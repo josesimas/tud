@@ -7,14 +7,15 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
 use crate::config::{LlmConfig, ProviderKind, Workspace};
-use crate::llm;
 use crate::logins::{self, Active, Login, LoginChange, Logins};
-use crate::store::{OpInfo, Store};
+use crate::store::{CacheRow, OpInfo, Store};
+use crate::{agent, cache, llm};
 
-pub const TABS: [&str; 3] = ["Overview", "Logins", "History"];
+pub const TABS: [&str; 4] = ["Overview", "Logins", "History", "Cache"];
 pub const OVERVIEW: usize = 0;
 pub const LOGINS: usize = 1;
 pub const HISTORY: usize = 2;
+pub const CACHE: usize = 3;
 
 /// The database in the current directory, if there is one.
 pub struct Db {
@@ -25,6 +26,8 @@ pub struct Db {
     pub tables: Vec<(String, i64)>,
     pub pending: usize,
     pub ops: Vec<OpInfo>,
+    /// Each cache entry with why it no longer holds (`None`: it does).
+    pub cache: Vec<(CacheRow, Option<String>)>,
 }
 
 pub struct Field {
@@ -68,7 +71,12 @@ pub enum PickFor {
 /// A change that needs a yes first.
 pub enum Action {
     RemoveLogin(String),
-    Undo { id: i64, cascade: bool },
+    Undo {
+        id: i64,
+        cascade: bool,
+    },
+    /// Forget these cache entries (all of them if empty).
+    ClearCache(Vec<i64>),
 }
 
 pub enum Modal {
@@ -121,6 +129,7 @@ pub struct App {
     pub active: Result<Active, String>,
     pub login_state: TableState,
     pub op_state: TableState,
+    pub cache_state: TableState,
     pub modal: Option<Modal>,
     pub status: Option<(String, bool)>,
     pub quit: bool,
@@ -144,6 +153,7 @@ impl App {
                     tables: Vec::new(),
                     pending: 0,
                     ops: Vec::new(),
+                    cache: Vec::new(),
                 })
             }
             None => None,
@@ -155,6 +165,7 @@ impl App {
             active: Err(String::new()),
             login_state: TableState::default().with_selected(0),
             op_state: TableState::default().with_selected(0),
+            cache_state: TableState::default().with_selected(0),
             modal: None,
             status: None,
             quit: false,
@@ -177,12 +188,17 @@ impl App {
                 .collect();
             db.pending = db.store.pending_blobs()?.len();
             db.ops = db.store.list_ops(500)?;
+            let system = agent::system_prompt(&db.store, &db.ws.system_override())?;
+            db.cache =
+                cache::entries(&db.store, &db.ws.config.cache, &cache::fingerprint(&system))?;
         }
         self.active = logins::resolve(self.db.as_ref().map(|d| &d.ws.config), &self.logins)
             .map_err(|e| format!("{e:#}"));
         clamp(&mut self.login_state, self.logins.logins.len());
         let ops = self.db.as_ref().map_or(0, |d| d.ops.len());
         clamp(&mut self.op_state, ops);
+        let entries = self.db.as_ref().map_or(0, |d| d.cache.len());
+        clamp(&mut self.cache_state, entries);
         Ok(())
     }
 
@@ -250,7 +266,7 @@ impl App {
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Tab | KeyCode::Right => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab | KeyCode::Left => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
-            KeyCode::Char(c @ '1'..='3') => self.tab = c as usize - '1' as usize,
+            KeyCode::Char(c @ '1'..='4') => self.tab = c as usize - '1' as usize,
             KeyCode::Char('r') | KeyCode::F(5) => match self.refresh() {
                 Ok(()) => self.say("Reloaded"),
                 Err(e) => self.fail(format!("{e:#}")),
@@ -264,6 +280,7 @@ impl App {
             code => match self.tab {
                 LOGINS => self.logins_key(code),
                 HISTORY => self.history_key(code),
+                CACHE => self.cache_key(code),
                 _ => {}
             },
         }
@@ -275,6 +292,10 @@ impl App {
             HISTORY => (
                 &mut self.op_state,
                 self.db.as_ref().map_or(0, |d| d.ops.len()),
+            ),
+            CACHE => (
+                &mut self.cache_state,
+                self.db.as_ref().map_or(0, |d| d.cache.len()),
             ),
             _ => return,
         };
@@ -396,11 +417,84 @@ impl App {
         });
     }
 
+    fn cache_key(&mut self, code: KeyCode) {
+        let Some(db) = &mut self.db else {
+            if matches!(code, KeyCode::Char(_)) {
+                self.fail("No database here, so no cache");
+            }
+            return;
+        };
+        let selected = self
+            .cache_state
+            .selected()
+            .and_then(|i| db.cache.get(i))
+            .map(|(r, _)| (r.id, r.request.clone()));
+        match code {
+            KeyCode::Char('x') | KeyCode::Delete => match selected {
+                Some((id, request)) => {
+                    self.modal = Some(Modal::Confirm {
+                        text: format!(
+                            "Forget #{id} ({})? The model is asked again next time.",
+                            short(&request, 40)
+                        ),
+                        action: Action::ClearCache(vec![id]),
+                    })
+                }
+                None => self.fail("Nothing cached yet"),
+            },
+            KeyCode::Char('X') => {
+                if db.cache.is_empty() {
+                    self.fail("Nothing cached yet");
+                    return;
+                }
+                self.modal = Some(Modal::Confirm {
+                    text: format!(
+                        "Forget all {} cache entries? The model is asked again next time.",
+                        db.cache.len()
+                    ),
+                    action: Action::ClearCache(Vec::new()),
+                });
+            }
+            KeyCode::Char('p') => {
+                let stale: Vec<i64> = db
+                    .cache
+                    .iter()
+                    .filter(|(_, why)| why.is_some())
+                    .map(|(r, _)| r.id)
+                    .collect();
+                let result = db
+                    .store
+                    .cache_delete(&stale)
+                    .map(|n| format!("Forgot {n} stale {}", entries(n)));
+                self.done(result);
+            }
+            KeyCode::Char('o') => {
+                db.ws.config.cache.enabled = !db.ws.config.cache.enabled;
+                let on = db.ws.config.cache.enabled;
+                let result = db.ws.save().map(|_| {
+                    if on {
+                        "The cache is on for this database".to_string()
+                    } else {
+                        "The cache is off for this database: every request goes to the model"
+                            .to_string()
+                    }
+                });
+                self.done(result);
+            }
+            _ => {}
+        }
+    }
+
     fn apply(&mut self, action: Action) {
         let result = match action {
             Action::RemoveLogin(name) => self.remove_login(&name),
             Action::Undo { id, cascade } => match &self.db {
                 Some(db) => db.store.undo(id, cascade).map(|m| capitalize(&m)),
+                None => Err(anyhow::anyhow!("No database here")),
+            },
+            Action::ClearCache(ids) => match &self.db {
+                Some(db) => cache::clear(&db.store, &ids, None)
+                    .map(|n| format!("Forgot {n} {}", entries(n))),
                 None => Err(anyhow::anyhow!("No database here")),
             },
         };
@@ -690,6 +784,14 @@ fn edit(value: &mut String, k: KeyEvent) {
     }
 }
 
+fn entries(n: usize) -> &'static str {
+    if n == 1 {
+        "cache entry"
+    } else {
+        "cache entries"
+    }
+}
+
 fn clamp(state: &mut TableState, len: usize) {
     state.select(match (state.selected(), len) {
         (_, 0) => None,
@@ -847,6 +949,48 @@ pub mod tests {
         typed(&mut a, "llama4");
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.logins.find("local").unwrap().model, "llama4");
+    }
+
+    #[test]
+    fn the_cache_tab_forgets_entries_and_switches_the_cache_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path(), true);
+        let store = &a.db.as_ref().unwrap().store;
+        for q in ["all staff", "how many staff"] {
+            cache::remember_answer(
+                store,
+                &cache::CacheConfig::default(),
+                agent::Mode::Select,
+                q,
+                "whatever",
+                &agent::Outcome::Reply("an answer".into()),
+                &[],
+                Default::default(),
+                1,
+            )
+            .unwrap();
+        }
+        a.reload().unwrap();
+        press(&mut a, KeyCode::Char('4'));
+        assert_eq!(a.tab, CACHE);
+        let db = a.db.as_ref().unwrap();
+        assert_eq!(db.cache.len(), 2);
+        assert!(
+            db.cache[0].1.as_deref().unwrap().contains("instructions"),
+            "made under other instructions, so stale"
+        );
+
+        press(&mut a, KeyCode::Char('x'));
+        press(&mut a, KeyCode::Char('y'));
+        assert_eq!(a.db.as_ref().unwrap().cache.len(), 1);
+        press(&mut a, KeyCode::Char('p'));
+        assert!(a.db.as_ref().unwrap().cache.is_empty());
+        assert_eq!(a.status.as_ref().unwrap().0, "Forgot 1 stale cache entry");
+
+        press(&mut a, KeyCode::Char('o'));
+        assert!(!Workspace::load(dir.path()).unwrap().config.cache.enabled);
+        press(&mut a, KeyCode::Char('o'));
+        assert!(Workspace::load(dir.path()).unwrap().config.cache.enabled);
     }
 
     #[test]

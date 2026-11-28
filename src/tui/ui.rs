@@ -8,7 +8,7 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, List, ListState, Paragraph, Row, Table, Tabs, Wrap,
 };
 
-use super::app::{App, HISTORY, LOGINS, Modal, OVERVIEW, TABS, short};
+use super::app::{App, CACHE, HISTORY, LOGINS, Modal, OVERVIEW, TABS, short};
 
 const ACCENT: Color = Color::Cyan;
 
@@ -20,7 +20,7 @@ its key in the OS keychain. A database uses the login it picked (Enter on
 the Logins tab), else its own config, else the default login (d).
 
 Everywhere
-  Tab ←/→ 1-3   switch tabs        ↑/↓ j/k PgUp/PgDn g/G   move
+  Tab ←/→ 1-4   switch tabs        ↑/↓ j/k PgUp/PgDn g/G   move
   r F5          reload             ?  help        q Esc  quit
 
 Logins
@@ -31,6 +31,10 @@ Logins
 
 History
   u  undo the selected operation   U  undo a schema change and what followed
+
+Cache (answers and file layouts reused instead of asking the model again)
+  x  forget the selected entry     X  forget all of them
+  p  forget the stale ones         o  switch the cache on or off here
 
 In a form: Tab/↑↓ move, Enter save, Esc cancel, Ctrl-R show the key,
 Ctrl-U clear the field. Agents can do all of this with `tud cli`.";
@@ -64,7 +68,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.tab {
         OVERVIEW => overview(f, app, body),
         LOGINS => logins(f, app, body),
-        _ => history(f, app, body),
+        HISTORY => history(f, app, body),
+        _ => cache_tab(f, app, body),
     }
     footer(f, app, foot);
 
@@ -77,6 +82,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     let keys = match app.tab {
         LOGINS => "a add  e edit  m model  Enter use here  d default  c clear  x remove",
         HISTORY => "u undo  U undo with what followed",
+        CACHE => "x forget  X forget all  p forget stale  o on/off",
         _ => "Tab switch tabs",
     };
     let hints = Line::from(vec![
@@ -291,6 +297,87 @@ fn history(f: &mut Frame, app: &mut App, area: Rect) {
         format!(" History ({}) ", db.ops.len()),
     );
     f.render_stateful_widget(t, area, &mut app.op_state);
+}
+
+fn cache_tab(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(db) = &app.db else {
+        f.render_widget(
+            Paragraph::new("No database here, so no cache.")
+                .block(Block::bordered().title(" Cache ")),
+            area,
+        );
+        return;
+    };
+    let cfg = &db.ws.config.cache;
+    let title = format!(
+        " Cache ({}) · {} · entries expire after {} ",
+        db.cache.len(),
+        if cfg.enabled { "on" } else { "OFF" },
+        if cfg.max_age_days == 0 {
+            "no age limit".to_string()
+        } else {
+            format!("{} days", cfg.max_age_days)
+        }
+    );
+    if db.cache.is_empty() {
+        f.render_widget(
+            Paragraph::new(
+                "Nothing cached yet. Answers to selects, and how files were loaded, are kept here \
+                 and reused while the data they depend on is unchanged.",
+            )
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(title)),
+            area,
+        );
+        return;
+    }
+    let rows: Vec<Row> = db
+        .cache
+        .iter()
+        .map(|(r, why)| {
+            let depends = if r.data.is_some() {
+                format!("{} + rows", r.tables.join(", "))
+            } else {
+                r.tables.join(", ")
+            };
+            let state = match why {
+                Some(w) => Cell::from(format!("stale: {w}")).yellow(),
+                None => Cell::from("ok").green(),
+            };
+            Row::new(vec![
+                Cell::from(format!("#{}", r.id)),
+                Cell::from(r.kind.clone()),
+                Cell::from(short(&r.request, 50)),
+                Cell::from(short(&depends, 30)).dark_gray(),
+                Cell::from(r.hits.to_string()),
+                Cell::from(r.last_used_at.clone().unwrap_or_else(|| "never".into())).dark_gray(),
+                state,
+            ])
+        })
+        .collect();
+    let t = table(
+        rows,
+        &[
+            Constraint::Length(5),
+            Constraint::Length(7),
+            Constraint::Min(20),
+            Constraint::Min(12),
+            Constraint::Length(5),
+            Constraint::Length(19),
+            Constraint::Min(10),
+        ],
+        &[
+            "id",
+            "kind",
+            "request",
+            "depends on",
+            "uses",
+            "last used",
+            "state",
+        ],
+        title,
+    );
+    f.render_stateful_widget(t, area, &mut app.cache_state);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -530,6 +617,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_cache_tab_shows_entries_and_why_they_are_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path(), true);
+        crate::cache::remember_answer(
+            &a.db.as_ref().unwrap().store,
+            &Default::default(),
+            crate::agent::Mode::Select,
+            "all the staff",
+            "other instructions",
+            &crate::agent::Outcome::Reply("Ann and Ben".into()),
+            &[],
+            Default::default(),
+            1,
+        )
+        .unwrap();
+        press(&mut a, KeyCode::Char('r'));
+        press(&mut a, KeyCode::Char('4'));
+        let screen = render(&mut a, 160, 20);
+        assert!(screen.contains("all the staff"), "{screen}");
+        assert!(screen.contains("stale: the instructions"), "{screen}");
+        assert!(screen.contains("Cache (1)"), "{screen}");
+        assert!(screen.contains("x forget"), "{screen}");
     }
 
     #[test]
