@@ -33,8 +33,12 @@ pub fn definitions(mode: Mode) -> Vec<ToolDef> {
         .into_iter()
         .filter(|t| match mode {
             Mode::Select => READ_ONLY.contains(&t.name),
-            Mode::Organize => t.name != "return_query",
-            _ => true,
+            Mode::Optimise => matches!(
+                t.name,
+                "describe_schema" | "sql_query" | "propose_optimisations" | "reply"
+            ),
+            Mode::Organize => !matches!(t.name, "return_query" | "propose_optimisations"),
+            _ => t.name != "propose_optimisations",
         })
         .collect()
 }
@@ -136,6 +140,24 @@ fn all() -> Vec<ToolDef> {
                 "sql": {"type": "string"},
                 "message": {"type": "string"}
             }, "required": ["sql"]}),
+        },
+        ToolDef {
+            name: "propose_optimisations",
+            description: "Finish an optimise command with your suggestions. Each index is one \
+                CREATE INDEX statement on a user table; TUD tests each against the queries and \
+                keeps only those that help. Tables are ideas shown to the person, never created \
+                automatically.",
+            schema: json!({"type": "object", "properties": {
+                "indexes": {"type": "array", "items": {"type": "object", "properties": {
+                    "sql": {"type": "string"},
+                    "reason": {"type": "string"}
+                }, "required": ["sql", "reason"]}},
+                "tables": {"type": "array", "items": {"type": "object", "properties": {
+                    "sql": {"type": "string"},
+                    "reason": {"type": "string"}
+                }, "required": ["sql", "reason"]}},
+                "summary": {"type": "string"}
+            }, "required": ["indexes"]}),
         },
         ToolDef {
             name: "reply",
@@ -250,6 +272,12 @@ pub fn call(op: &Op, mode: Mode, name: &str, input: &Json, only: Option<&[i64]>)
                 .filter(|m| !m.is_empty())
                 .map(String::from);
             return Ok(Step::Done(Outcome::Query { sql, message }));
+        }
+        "propose_optimisations" => {
+            if !input["indexes"].is_array() {
+                bail!("`indexes` must be an array (it may be empty)");
+            }
+            return Ok(Step::Done(Outcome::Proposals(input.clone())));
         }
         "reply" => {
             return Ok(Step::Done(Outcome::Reply(

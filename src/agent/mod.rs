@@ -33,6 +33,7 @@ pub enum Mode {
     Delete,
     Correct,
     Free,
+    Optimise,
 }
 
 impl Mode {
@@ -43,6 +44,7 @@ impl Mode {
             Mode::Delete => "delete",
             Mode::Correct => "correct",
             Mode::Free => "free",
+            Mode::Optimise => "optimise",
         }
     }
 
@@ -65,6 +67,18 @@ impl Mode {
                 "No verb was given. Decide what the person wants: for questions about the data \
                  finish with return_query; otherwise make the change and reply."
             }
+            Mode::Optimise => {
+                "Suggest indexes that would make the queries listed in the request faster, using \
+                 their plans and the row counts. You may run sql_query to see how selective a \
+                 column is. Good candidates are columns compared with = in WHERE or JOIN ON on \
+                 tables with many rows, then columns used for ranges, ORDER BY or GROUP BY; in a \
+                 composite index put the equality columns first. Don't suggest an index on a \
+                 table with fewer than about 1000 rows, one that repeats an existing index or its \
+                 leading columns, a UNIQUE index, or one on a column most rows share. You may also \
+                 suggest a new table (a lookup table, or a summary of a large one) when it would \
+                 clearly help; those are shown to the person as ideas and never created \
+                 automatically. Finish with propose_optimisations, or reply if nothing would help."
+            }
         }
     }
 }
@@ -76,6 +90,8 @@ pub enum Outcome {
         sql: String,
         message: Option<String>,
     },
+    /// What `propose_optimisations` was called with.
+    Proposals(serde_json::Value),
 }
 
 pub struct Agent<'a> {

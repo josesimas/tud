@@ -224,6 +224,7 @@ pub fn remember_answer(
         // A free-form request that ended in a reply may have been a change it couldn't make;
         // asking again is the safe choice.
         Outcome::Reply(_) if mode != Mode::Select => return Ok(()),
+        Outcome::Proposals(_) => return Ok(()),
         Outcome::Reply(message) => {
             let tables = if explored.is_empty() {
                 store.user_tables()?.into_iter().collect()

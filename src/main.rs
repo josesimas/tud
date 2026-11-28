@@ -7,6 +7,7 @@ mod cli;
 mod config;
 mod llm;
 mod logins;
+mod optimise;
 mod progress;
 mod render;
 mod store;
@@ -121,6 +122,19 @@ enum Cmd {
         /// Allow undoing a schema change, which also reverts every later operation.
         #[arg(long)]
         cascade: bool,
+    },
+    /// Look for indexes (and new tables) that would speed up the queries this database gets.
+    ///
+    /// The queries come from the cache and the history. Each suggested index is tested against
+    /// them and only those that help are offered; the change can be undone with `tud undo`.
+    #[command(alias = "optimize")]
+    Optimise {
+        /// Create the indexes that help without asking.
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
+        /// Only report; change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// List or clear the answers and file layouts TUD reuses instead of asking the model again.
     Cache {
@@ -240,6 +254,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", capitalize(&app.store.undo(*op_id, *cascade)?));
             Ok(())
         }
+        Cmd::Optimise { yes, dry_run } => app.optimise(*yes, *dry_run),
         Cmd::Cache { action } => app.cache_cmd(action.as_ref().unwrap_or(&CacheCmd::List)),
         Cmd::Prompt {
             action: PromptCmd::Show,
@@ -536,6 +551,7 @@ impl App<'_> {
                 let msg = match outcome {
                     Outcome::Reply(m) => m,
                     Outcome::Query { message, .. } => message.unwrap_or_else(|| "organized".into()),
+                    Outcome::Proposals(_) => "organized".into(),
                 };
                 self.explain(&op.statements(), None);
                 let op_id = op.id;
@@ -580,6 +596,9 @@ impl App<'_> {
             && (self.cli.no_organize || self.store.pending_blobs()?.is_empty())
             && let Ok(result) = self.store.query(&request, None)
         {
+            // Recorded like any query, so `tud optimise` knows the database gets it.
+            let op = self.store.begin_op(mode.verb(), &request, false)?;
+            op.commit(&format!("returned {} rows: {request}", result.rows.len()))?;
             self.explain(&[], Some(&request));
             return self.show(&result, output.as_deref(), None);
         }
@@ -635,6 +654,10 @@ impl App<'_> {
                 self.usage(&agent);
                 self.show(&result, output.as_deref(), message.as_deref())?;
             }
+            // Only `tud optimise` offers the tool that ends this way.
+            Outcome::Proposals(_) => {
+                bail!("the model sent optimisation ideas instead of an answer")
+            }
         }
         if reusable {
             cache::remember_answer(
@@ -665,6 +688,7 @@ impl App<'_> {
         let op = self.store.begin_op(mode.verb(), request, false)?;
         let op_id = op.id;
         match outcome {
+            Outcome::Proposals(_) => return Ok(false),
             Outcome::Reply(msg) => {
                 op.commit(&format!("(saved answer #{id}) {msg}"))?;
                 self.store.cache_used(id, op_id)?;
@@ -692,6 +716,163 @@ impl App<'_> {
             }
         }
         Ok(true)
+    }
+
+    fn optimise(&self, yes: bool, dry_run: bool) -> Result<()> {
+        eprintln!("tud: collecting the queries this database gets, from the cache and history...");
+        let queries = optimise::workload(&self.store)?;
+        let slow: Vec<(usize, &optimise::Query)> = queries
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| !optimise::slow_steps(&q.plan).is_empty())
+            .collect();
+        eprintln!(
+            "tud: {} distinct quer{}; {} read a whole table or sort",
+            queries.len(),
+            if queries.len() == 1 { "y" } else { "ies" },
+            slow.len()
+        );
+        for (i, q) in &slow {
+            eprintln!(
+                "tud:   #{} (run {}x, {:.1} ms) {}: {}",
+                i + 1,
+                q.uses,
+                q.time.as_secs_f64() * 1000.0,
+                truncate(&q.sql, 60),
+                optimise::slow_steps(&q.plan).join("; ")
+            );
+        }
+
+        eprintln!("tud: asking the model for ideas...");
+        let agent = self.agent()?;
+        let op = self.store.begin_op("optimise", "suggest indexes", false)?;
+        let request = optimise::request(&self.store, &queries)?;
+        let outcome = match agent.run(&op, Mode::Optimise, &request, false) {
+            Ok(o) => o,
+            Err(e) => {
+                op.rollback(&format!("{e:#}"))?;
+                return Err(e);
+            }
+        };
+        let ideas = match outcome {
+            Outcome::Proposals(p) => p,
+            Outcome::Reply(m)
+            | Outcome::Query {
+                message: Some(m), ..
+            } => {
+                op.commit(&m)?;
+                println!("{m}");
+                return Ok(());
+            }
+            Outcome::Query { .. } => {
+                op.commit("no suggestions")?;
+                println!("No suggestions");
+                return Ok(());
+            }
+        };
+        let pairs = |key: &str| -> Vec<(String, String)> {
+            ideas[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| {
+                    Some((
+                        i["sql"].as_str()?.to_string(),
+                        i["reason"].as_str().unwrap_or_default().to_string(),
+                    ))
+                })
+                .collect()
+        };
+        let (indexes, tables) = (pairs("indexes"), pairs("tables"));
+        op.commit(&format!(
+            "{} index and {} table suggestion(s)",
+            indexes.len(),
+            tables.len()
+        ))?;
+        self.usage(&agent);
+        if let Some(summary) = ideas["summary"].as_str() {
+            println!("{summary}\n");
+        }
+
+        if indexes.is_empty() {
+            println!("No indexes suggested");
+        } else {
+            let size = std::fs::metadata(self.ws.db_path()).map_or(0, |m| m.len());
+            if size >= progress::LARGE {
+                eprintln!(
+                    "tud: snapshotting the database ({}) so the change can be undone...",
+                    progress::size(size)
+                );
+            }
+            let op = self.store.begin_op(
+                "optimise",
+                &format!("{} suggested index(es)", indexes.len()),
+                true,
+            )?;
+            eprintln!(
+                "tud: testing {} index(es) against the queries...",
+                indexes.len()
+            );
+            let tested = optimise::test(&op, &queries, &indexes)?;
+            println!("Indexes");
+            for t in &tested {
+                let mark = if t.rejected.is_none() { "✓" } else { "✗" };
+                println!("  {mark} {}", t.sql);
+                if !t.reason.is_empty() {
+                    println!("      {}", t.reason);
+                }
+                for (n, before, after, plan_before, plan_after) in &t.effects {
+                    let plans = if plan_before == plan_after {
+                        "plan unchanged".to_string()
+                    } else {
+                        format!("{plan_before} → {plan_after}")
+                    };
+                    println!(
+                        "      #{n}: {:.1} ms → {:.1} ms; {plans}",
+                        before.as_secs_f64() * 1000.0,
+                        after.as_secs_f64() * 1000.0
+                    );
+                }
+                if let Some(why) = &t.rejected {
+                    println!("      not kept: {why}");
+                }
+            }
+            let kept: Vec<&optimise::Tested> =
+                tested.iter().filter(|t| t.rejected.is_none()).collect();
+            if kept.is_empty() {
+                op.rollback("no suggested index helped")?;
+                println!("\nNone of them helped, so nothing changed");
+            } else if dry_run {
+                op.rollback("dry run")?;
+                println!("\n--dry-run: nothing changed");
+            } else if yes || confirm(&format!("Create {} index(es)?", kept.len()))? {
+                for t in &kept {
+                    op.execute(&t.sql)?;
+                }
+                // Fresh statistics help SQLite's planner use them well.
+                op.execute("ANALYZE")?;
+                let id = op.id;
+                let names: Vec<&str> = kept.iter().map(|t| t.name.as_str()).collect();
+                op.commit(&format!("created {}", names.join(", ")))?;
+                println!("\nCreated {} (undo with `tud undo {id}`)", names.join(", "));
+            } else {
+                op.rollback("not confirmed")?;
+                println!("\nNothing changed (--yes creates them without asking)");
+            }
+        }
+
+        if !tables.is_empty() {
+            println!(
+                "\nIdeas for new tables (not created: a derived table goes stale as the data changes)"
+            );
+            for (sql, reason) in &tables {
+                println!("  {sql}");
+                if !reason.is_empty() {
+                    println!("      {reason}");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn cache_cmd(&self, action: &CacheCmd) -> Result<()> {
@@ -825,6 +1006,19 @@ impl App<'_> {
         println!("{t}");
         Ok(())
     }
+}
+
+/// Asks a yes/no question on the terminal; without one, the answer is no.
+fn confirm(question: &str) -> Result<bool> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 /// Splits a trailing `, file.csv` off a request, as in `tud select 'all employees', staff.csv`.

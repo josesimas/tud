@@ -282,11 +282,12 @@ impl Store {
         Ok(out)
     }
 
-    /// The `CREATE` statements of these tables (and their indexes), "missing" for absent ones.
+    /// The `CREATE` statements of these tables (or views), "missing" for absent ones. Indexes
+    /// are left out: they change how fast a query runs, not what it returns.
     pub fn schema_of(&self, tables: &[String]) -> Result<String> {
         let mut stmt = self.conn.prepare(
             "SELECT group_concat(sql, ';') FROM (SELECT sql FROM sqlite_master
-             WHERE tbl_name = ?1 AND sql IS NOT NULL ORDER BY type DESC, name)",
+             WHERE tbl_name = ?1 AND type IN ('table', 'view') AND sql IS NOT NULL)",
         )?;
         let mut out = String::new();
         for t in tables {
@@ -430,6 +431,36 @@ impl Store {
 
     pub fn pending_blobs(&self) -> Result<Vec<BlobInfo>> {
         self.blobs_where("status = 'pending'")
+    }
+
+    /// The `CREATE INDEX` statements on user tables, as `(table, sql)`.
+    pub fn indexes(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tbl_name, sql FROM sqlite_master
+             WHERE type = 'index' AND sql IS NOT NULL
+               AND tbl_name NOT LIKE '\\_tud\\_%' ESCAPE '\\' AND tbl_name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+             ORDER BY tbl_name, name",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Recent `select` and free-form queries from the history: `(sql, times run)`.
+    pub fn recent_queries(&self, limit: usize) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT summary FROM _tud_ops
+             WHERE verb IN ('select', 'free') AND status = 'committed' AND summary LIKE 'returned %'
+             ORDER BY id DESC LIMIT ?1",
+        )?;
+        let summaries = stmt.query_map([limit as i64], |r| r.get::<_, String>(0))?;
+        let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+        for s in summaries {
+            // "returned N rows: SQL" or "returned N rows (saved answer #id): SQL"
+            if let Some((_, sql)) = s?.split_once(": ") {
+                *counts.entry(sql.to_string()).or_default() += 1;
+            }
+        }
+        Ok(counts.into_iter().collect())
     }
 
     /// Which of these blobs are organized.

@@ -176,3 +176,26 @@ max_entries = 1000    # least recently used go first
 ```
 
 Agents can use `tud cli cache list|clear|prune` for the same in JSON. Changes made to the database file outside TUD aren't tracked; run `tud cache clear` after those.
+
+## Optimising
+
+`tud optimise` (or `optimize`) looks for indexes that would make the queries this database actually gets faster:
+
+1. It gathers the common queries from the cache (an answer reused often counts for more) and from the history of `select`s, including SQL you typed yourself.
+2. It reads SQLite's plan for each and reports the ones that read a whole table or sort.
+3. The model gets the schema, row counts, existing indexes and those queries with their plans, may look at the data (for example, how selective a column is), and suggests indexes, and possibly new tables.
+4. TUD tests every suggested index for real: it creates it, compares each affected query's plan and timing before and after, and drops it again. Each one is measured on top of those already accepted, so it has to beat them, not just the bare table. Only indexes that avoid a scan or sort, or clearly speed up a slow query, are kept. `UNIQUE` indexes are refused, since they change which rows can be stored.
+
+```console
+$ tud optimise
+tud:   #1 (run 3x, 23.7 ms) SELECT * FROM orders WHERE customer = 'c7': SCAN orders
+Indexes
+  ✓ CREATE INDEX idx_orders_customer ON orders(customer)
+      #1: 23.7 ms → 0.5 ms; SCAN orders → SEARCH orders USING INDEX idx_orders_customer (customer=?)
+  ✗ CREATE INDEX idx_orders_note ON orders(note)
+      not kept: SQLite didn't use it to avoid a scan or sort, and no query got faster
+Create 1 index(es)? [y/N] y
+Created idx_orders_customer (undo with `tud undo 6`)
+```
+
+`--yes` creates them without asking and `--dry-run` only reports. Creating them is one operation, so `tud undo` removes them again. Suggested new tables (a summary of a large table, a lookup table) are only shown as ideas: a derived table would go stale as the data changes. Adding an index doesn't expire cached answers, since it changes how fast a query runs, not what it returns.
