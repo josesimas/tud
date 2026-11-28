@@ -20,14 +20,7 @@ Database CRM-ERP-hrume created
 Add data:
 
 ```console
-$ tud insert 'employees Bob Smith, Mary Gaugin, George Finch'
-Inserted
-```
-
-Add data from a file:
-
-```console
-$ tud insert employees.csv
+$ tud insert 'employees Bob Smith, Mary Gaugin, George Finch, Gary Smith'
 Inserted
 ```
 
@@ -38,11 +31,23 @@ $ tud select 'all employees'
 1, "Bob Smith"
 2, "Mary Gaugin"
 3, "George Finch"
+4, 'Gary Smith'
 ```
 
 Delete data:
 
 ```console
-$ tud delete 'employee with Finch surname'
-Deleted employee George Finch
+$ tud delete 'employee with Smith surname'
+Deleted employees Bob Smith and Gary Smith
+$ tud correct 'I meant to delete only Bob Smith'
+Corrected, Gary Smith was undeleted
+```
+
+### Other options
+
+Add data from a file:
+
+```console
+$ tud insert employees.csv
+Inserted
 ```
