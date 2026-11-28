@@ -17,6 +17,17 @@ pub enum ProviderKind {
     Anthropic,
     /// Any OpenAI-compatible chat completions endpoint (Ollama, llama.cpp, OpenAI, ...).
     Openai,
+    /// OpenCode's hosted models, through their OpenAI-compatible endpoint.
+    Opencode,
+    /// OpenRouter, through its OpenAI-compatible endpoint.
+    Openrouter,
+}
+
+impl ProviderKind {
+    /// Hosted providers fail without a key; local OpenAI-compatible servers usually need none.
+    pub fn requires_key(self) -> bool {
+        self != ProviderKind::Openai
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +66,26 @@ impl LlmConfig {
                 base_url: "http://localhost:11434/v1".into(),
                 api_key_env: "OPENAI_API_KEY".into(),
                 max_tokens: 8000,
+                max_turns: 40,
+                effort: None,
+                fallbacks: false,
+            },
+            ProviderKind::Opencode => LlmConfig {
+                provider,
+                model: "claude-opus-5-5".into(),
+                base_url: "https://opencode.ai/inference/openai/v1".into(),
+                api_key_env: "OPENCODE_API_KEY".into(),
+                max_tokens: 16000,
+                max_turns: 40,
+                effort: None,
+                fallbacks: false,
+            },
+            ProviderKind::Openrouter => LlmConfig {
+                provider,
+                model: "anthropic/claude-opus-5.5".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                api_key_env: "OPENROUTER_API_KEY".into(),
+                max_tokens: 16000,
                 max_turns: 40,
                 effort: None,
                 fallbacks: false,
@@ -229,6 +260,23 @@ mod tests {
     #[test]
     fn name_without_description() {
         assert!(generate_name("").starts_with("tud-"));
+    }
+
+    #[test]
+    fn hosted_gateway_defaults() {
+        let oc = LlmConfig::defaults(ProviderKind::Opencode);
+        assert_eq!(oc.api_key_env, "OPENCODE_API_KEY");
+        assert!(oc.base_url.starts_with("https://opencode.ai/"));
+        let or = LlmConfig::defaults(ProviderKind::Openrouter);
+        assert_eq!(or.model, "anthropic/claude-opus-5.5");
+        assert!(ProviderKind::Openrouter.requires_key());
+        assert!(!ProviderKind::Openai.requires_key());
+        let text = toml::to_string(&Config {
+            db: "x".into(),
+            llm: or,
+        })
+        .unwrap();
+        assert!(text.contains("provider = \"openrouter\""), "{text}");
     }
 
     #[test]

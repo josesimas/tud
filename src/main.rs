@@ -245,7 +245,7 @@ fn init(
     let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
     store.init(&name, description)?;
     println!("Database {name} created");
-    if ws.config.llm.provider == ProviderKind::Anthropic && ws.config.llm.api_key().is_none() {
+    if ws.config.llm.provider.requires_key() && ws.config.llm.api_key().is_none() {
         eprintln!(
             "note: set {} (or add it to ~/.tud/credentials.toml) before querying",
             ws.config.llm.api_key_env

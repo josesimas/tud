@@ -92,17 +92,20 @@ pub trait Provider {
 
 pub fn from_config(cfg: &LlmConfig) -> Result<Box<dyn Provider>> {
     let key = cfg.api_key();
+    if key.is_none() && cfg.provider.requires_key() {
+        bail!(
+            "no API key: set {} or add it to ~/.tud/credentials.toml",
+            cfg.api_key_env
+        );
+    }
     Ok(match cfg.provider {
-        ProviderKind::Anthropic => {
-            let Some(key) = key else {
-                bail!(
-                    "no API key: set {} or add it to ~/.tud/credentials.toml",
-                    cfg.api_key_env
-                );
-            };
-            Box::new(anthropic::Anthropic::new(cfg.clone(), key))
+        ProviderKind::Anthropic => Box::new(anthropic::Anthropic::new(
+            cfg.clone(),
+            key.unwrap_or_default(),
+        )),
+        ProviderKind::Openai | ProviderKind::Opencode | ProviderKind::Openrouter => {
+            Box::new(openai::OpenAi::new(cfg.clone(), key))
         }
-        ProviderKind::Openai => Box::new(openai::OpenAi::new(cfg.clone(), key)),
     })
 }
 

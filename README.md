@@ -86,6 +86,17 @@ The implementation plan is in [docs/PLAN.md](docs/PLAN.md).
 $ tud init --provider openai --base-url http://localhost:11434/v1 --model qwen3 'my recipes'
 ```
 
+Hosted gateways have their own providers with sensible defaults:
+
+| Provider | Key variable | Default model | Endpoint |
+|---|---|---|---|
+| `--provider opencode` | `OPENCODE_API_KEY` | `claude-opus-5-5` | `https://opencode.ai/inference/openai/v1` |
+| `--provider openrouter` | `OPENROUTER_API_KEY` | `anthropic/claude-opus-5.5` | `https://openrouter.ai/api/v1` |
+
+```console
+$ tud init --provider openrouter --model ~anthropic/claude-opus-latest 'my recipes'
+```
+
 `tud prompt dump` writes the built-in system prompt to `./system.md`; edit it and TUD uses it instead.
 
 ## Housekeeping commands

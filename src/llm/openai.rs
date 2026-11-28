@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use super::{Block, Message, Provider, Response, Role, StopReason, ToolDef, Usage};
-use crate::config::LlmConfig;
+use crate::config::{LlmConfig, ProviderKind};
 
 pub struct OpenAi {
     cfg: LlmConfig,
@@ -44,11 +44,16 @@ impl Provider for OpenAi {
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')
         );
-        let headers: Vec<(&str, String)> = self
+        let mut headers: Vec<(&str, String)> = self
             .key
             .iter()
             .map(|k| ("authorization", format!("Bearer {k}")))
             .collect();
+        if self.cfg.provider == ProviderKind::Openrouter {
+            // Optional app attribution shown on openrouter.ai.
+            headers.push(("http-referer", "https://github.com/josesimas/tud".into()));
+            headers.push(("x-openrouter-title", "TUD".into()));
+        }
         let resp = super::post_json(
             &self.agent,
             &url,
