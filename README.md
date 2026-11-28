@@ -62,3 +62,7 @@ TUD is a command line interface that stores the data in a generic blob record of
 Backing this is an agentic loop that decides how the data is stored. This loop is resposible for answering user requests and keeping the data organized in the best way. It can be left to its own devices or it can have a kind of a skill that gives broad directions and hints on what the data is and how it could be organised.
 
 *P.S. In case it isn't obvious, this is a concept, not a production ready database server. Use at your own risk. Ideas are welcome.*
+
+## Internals
+
+The cli is self contained and it is a single portable executable. The agentic loop is driven by a system prompt that is in the executable but can be dumped and replaced if a file called system.md is in the database folder. The configuration of the backing LLM is saved under .tud.
