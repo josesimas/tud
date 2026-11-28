@@ -1,6 +1,6 @@
 # TUD - The Universal Database
 
-TUD is to databases what a harness is for code. You give it data, you ask for data, you delete data without worrying about how it is stored. As far as the user is concerned there is no schema or maybe there isn't even a database, but, somehow, the data is saved and retrieved. Like the old ORMSs promised, no SQL knowledge required.
+TUD is to databases what an agentic harness is for code. You give it data, you ask for data, you delete data without worrying about how it is stored. As far as the user is concerned there is no schema or maybe there isn't even a database, but, somehow, the data is saved and retrieved. Like the old ORMSs promised, no SQL knowledge required.
 
 ## Commands
 
