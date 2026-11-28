@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::{Block, Message, Provider, Response, Role, StopReason, ToolDef, Usage};
 use crate::config::LlmConfig;
 
-const API_VERSION: &str = "2023-06-01";
+pub(super) const API_VERSION: &str = "2023-06-01";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
 pub struct Anthropic {

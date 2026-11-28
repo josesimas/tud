@@ -390,6 +390,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Undoes operation `target` as an operation of its own, returning what happened.
+    pub fn undo(&self, target: i64, cascade: bool) -> Result<String> {
+        let op = self.begin_op("undo", &format!("#{target}"), true)?;
+        match op.undo(target, cascade) {
+            Ok(msg) => {
+                op.commit(&msg)?;
+                Ok(msg)
+            }
+            Err(e) => {
+                op.rollback(&e.to_string())?;
+                Err(e)
+            }
+        }
+    }
+
     /// Starts an operation. Mutating operations snapshot the database first (schema changes
     /// can't be undone from a changeset) and record their data changes in a session.
     pub fn begin_op(&self, verb: &str, input: &str, mutating: bool) -> Result<Op<'_>> {

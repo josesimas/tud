@@ -97,6 +97,23 @@ Hosted gateways have their own providers with sensible defaults:
 $ tud init --provider openrouter --model ~anthropic/claude-opus-latest 'my recipes'
 ```
 
+### Model logins
+
+A login is a named provider, key and model, kept per user in `~/.tud/logins.toml` (`TUD_HOME` moves it). A database uses the login it picked, else its own `[llm]` table, else the default login, so one login serves every database. Keys never go into a database's `.tud` folder or any command's output.
+
+`tud tui` is for people: tabs for an overview of the database here, the logins (add, edit, pick a model from the provider's list, use here, make default, remove) and the operation history (undo).
+
+`tud cli` is for scripts and agents. It prints JSON when piped (`--json`/`--text` force either), errors are `{"error": ...}` on stderr, and the exit code is 0 ok, 1 failed, 2 bad usage or 3 no such item:
+
+```console
+$ echo "$KEY" | tud cli logins add work --provider openrouter --api-key -
+$ tud cli logins use work            # this database; --global makes it the default
+$ tud cli model claude-sonnet-5-5    # change the model of the login in use
+$ tud cli logins models work         # what the provider offers
+$ tud cli status                     # database, model in use, logins
+$ tud cli history --after-id 12      # also: tud cli undo 13
+```
+
 `tud prompt dump` writes the built-in system prompt to `./system.md`; edit it and TUD uses it instead.
 
 ## Housekeeping commands

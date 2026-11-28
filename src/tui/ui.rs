@@ -1,0 +1,552 @@
+//! Drawing only; state lives in `app.rs`.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, List, ListState, Paragraph, Row, Table, Tabs, Wrap,
+};
+
+use super::app::{App, HISTORY, LOGINS, Modal, OVERVIEW, TABS, short};
+
+const ACCENT: Color = Color::Cyan;
+
+const HELP: &str = "\
+tud tui manages the model logins TUD uses and the database in this folder.
+
+A login is a provider, a key and a model, kept in ~/.tud/logins.toml. A
+database uses the login it picked (Enter on the Logins tab), else its own
+config, else the default login (d).
+
+Everywhere
+  Tab ←/→ 1-3   switch tabs        ↑/↓ j/k PgUp/PgDn g/G   move
+  r F5          reload             ?  help        q Esc  quit
+
+Logins
+  a  add a login                   e  edit (name, key, model, URL)
+  m  pick a model from the provider's list
+  Enter  use for this database     d  make it the default
+  c  stop this database picking its own   x  remove
+
+History
+  u  undo the selected operation   U  undo a schema change and what followed
+
+In a form: Tab/↑↓ move, Enter save, Esc cancel, Ctrl-R show the key,
+Ctrl-U clear the field. Agents can do all of this with `tud cli`.";
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let [top, body, foot] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(3),
+        Constraint::Length(2),
+    ])
+    .areas(f.area());
+
+    let place = match &app.db {
+        Some(db) => format!(" tud · {} ", db.name),
+        None => " tud · no database here ".into(),
+    };
+    let tabs = Tabs::new(
+        TABS.iter()
+            .enumerate()
+            .map(|(i, t)| format!("{} {t}", i + 1)),
+    )
+    .select(app.tab)
+    .highlight_style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
+    .block(
+        Block::new()
+            .borders(Borders::BOTTOM)
+            .title(Line::from(place).right_aligned()),
+    );
+    f.render_widget(tabs, top);
+
+    match app.tab {
+        OVERVIEW => overview(f, app, body),
+        LOGINS => logins(f, app, body),
+        _ => history(f, app, body),
+    }
+    footer(f, app, foot);
+
+    if let Some(m) = &app.modal {
+        modal(f, m, f.area());
+    }
+}
+
+fn footer(f: &mut Frame, app: &App, area: Rect) {
+    let keys = match app.tab {
+        LOGINS => "a add  e edit  m model  Enter use here  d default  c clear  x remove",
+        HISTORY => "u undo  U undo with what followed",
+        _ => "Tab switch tabs",
+    };
+    let hints = Line::from(vec![
+        Span::styled(keys, Style::new().fg(ACCENT)),
+        Span::styled(
+            "   r reload  ? help  q quit",
+            Style::new().fg(Color::DarkGray),
+        ),
+    ]);
+    let status = match &app.status {
+        Some((text, true)) => Line::from(text.as_str()).fg(Color::Red),
+        Some((text, false)) => Line::from(text.as_str()).fg(Color::Green),
+        None => Line::default(),
+    };
+    f.render_widget(Paragraph::new(vec![hints, status]), area);
+}
+
+fn overview(f: &mut Frame, app: &App, area: Rect) {
+    let label = |s: &'static str| Span::styled(format!("{s:>10}  "), Style::new().fg(ACCENT));
+    let mut lines = Vec::new();
+    match &app.db {
+        Some(db) => {
+            lines.push(Line::from(vec![label("Database"), db.name.clone().bold()]));
+            if !db.description.is_empty() {
+                lines.push(Line::from(vec![label(""), db.description.clone().into()]));
+            }
+            lines.push(Line::from(vec![
+                label("File"),
+                db.ws.db_path().display().to_string().into(),
+            ]));
+            lines.push(Line::from(vec![
+                label("Pending"),
+                format!("{} insert(s) waiting to be organized", db.pending).into(),
+            ]));
+        }
+        None => lines.push(Line::from(vec![
+            label("Database"),
+            "none here; run `tud init` in a folder to create one".dark_gray(),
+        ])),
+    }
+    lines.push(Line::default());
+    match &app.active {
+        Ok(a) => {
+            let from = match (&a.login, a.source.key()) {
+                (Some(l), "database") => format!("login {l}, chosen for this database"),
+                (Some(l), _) => format!("login {l}, the default"),
+                (None, _) => "this database's own config".into(),
+            };
+            lines.push(Line::from(vec![label("Model"), a.llm.model.clone().bold()]));
+            lines.push(Line::from(vec![
+                label("Provider"),
+                a.llm.provider.label().into(),
+            ]));
+            lines.push(Line::from(vec![label("From"), from.into()]));
+            let key = crate::logins::key_source(&a.llm);
+            lines.push(Line::from(vec![
+                label("Key"),
+                match key {
+                    "none" if a.llm.provider.requires_key() => {
+                        format!("none (set {})", a.llm.api_key_env).red()
+                    }
+                    k => k.to_string().green(),
+                },
+            ]));
+        }
+        Err(e) => lines.push(Line::from(vec![label("Model"), e.clone().red()])),
+    }
+    if let Some(db) = &app.db {
+        lines.push(Line::default());
+        if db.tables.is_empty() {
+            lines.push(Line::from(vec![label("Tables"), "none yet".dark_gray()]));
+        }
+        for (i, (name, rows)) in db.tables.iter().enumerate() {
+            let l = if i == 0 { label("Tables") } else { label("") };
+            lines.push(Line::from(vec![
+                l,
+                format!("{name} ").into(),
+                format!("{rows} row(s)").dark_gray(),
+            ]));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(" Overview ")),
+        area,
+    );
+}
+
+fn table<'a>(
+    rows: Vec<Row<'a>>,
+    widths: &[Constraint],
+    header: &[&'a str],
+    title: String,
+) -> Table<'a> {
+    Table::new(rows, widths.to_vec())
+        .header(
+            Row::new(header.to_vec()).style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        )
+        .row_highlight_style(
+            Style::new()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ")
+        .block(Block::bordered().title(title))
+}
+
+fn logins(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.logins.logins.is_empty() {
+        f.render_widget(
+            Paragraph::new("No logins yet. Press a to add one.")
+                .block(Block::bordered().title(" Logins ")),
+            area,
+        );
+        return;
+    }
+    let in_use = app.in_use().map(String::from);
+    let rows: Vec<Row> = app
+        .logins
+        .logins
+        .iter()
+        .map(|l| {
+            let mark = match (
+                in_use.as_deref() == Some(&l.name),
+                app.logins.is_default(&l.name),
+            ) {
+                (true, true) => "●★",
+                (true, false) => "● ",
+                (false, true) => " ★",
+                _ => "  ",
+            };
+            let llm = l.llm();
+            let key = match l.key_source() {
+                "none" if l.provider.requires_key() => Cell::from("none").red(),
+                "none" => Cell::from("none").dark_gray(),
+                k => Cell::from(k).green(),
+            };
+            Row::new(vec![
+                Cell::from(mark).fg(ACCENT),
+                Cell::from(l.name.clone()),
+                Cell::from(l.provider.key()),
+                Cell::from(llm.model),
+                key,
+                Cell::from(llm.base_url).dark_gray(),
+            ])
+        })
+        .collect();
+    let t = table(
+        rows,
+        &[
+            Constraint::Length(2),
+            Constraint::Length(16),
+            Constraint::Length(11),
+            Constraint::Min(18),
+            Constraint::Length(11),
+            Constraint::Min(10),
+        ],
+        &["", "name", "provider", "model", "key", "endpoint"],
+        format!(
+            " Logins ({}) · ● in use here  ★ default ",
+            app.logins.logins.len()
+        ),
+    );
+    f.render_stateful_widget(t, area, &mut app.login_state);
+}
+
+fn history(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(db) = &app.db else {
+        f.render_widget(
+            Paragraph::new("No database here, so no history.")
+                .block(Block::bordered().title(" History ")),
+            area,
+        );
+        return;
+    };
+    let rows: Vec<Row> = db
+        .ops
+        .iter()
+        .map(|o| {
+            let status = if o.had_ddl {
+                format!("{} (schema)", o.status)
+            } else {
+                o.status.clone()
+            };
+            let status = match o.status.as_str() {
+                "committed" => Cell::from(status),
+                "undone" | "failed" => Cell::from(status).dark_gray(),
+                _ => Cell::from(status).yellow(),
+            };
+            Row::new(vec![
+                Cell::from(format!("#{}", o.id)),
+                Cell::from(o.ts.clone()).dark_gray(),
+                Cell::from(o.verb.clone()),
+                status,
+                Cell::from(short(&o.input, 60)),
+                Cell::from(short(o.summary.as_deref().unwrap_or(""), 80)).dark_gray(),
+            ])
+        })
+        .collect();
+    let t = table(
+        rows,
+        &[
+            Constraint::Length(6),
+            Constraint::Length(19),
+            Constraint::Length(9),
+            Constraint::Length(18),
+            Constraint::Min(16),
+            Constraint::Min(16),
+        ],
+        &["id", "when", "verb", "status", "request", "result"],
+        format!(" History ({}) ", db.ops.len()),
+    );
+    f.render_stateful_widget(t, area, &mut app.op_state);
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn boxed(f: &mut Frame, area: Rect, title: &str, color: Color, lines: Vec<Line>) {
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .title(format!(" {title} "))
+                .border_style(Style::new().fg(color)),
+        ),
+        area,
+    );
+}
+
+fn modal(f: &mut Frame, m: &Modal, area: Rect) {
+    let dim = Style::new().fg(Color::DarkGray);
+    match m {
+        Modal::Help => {
+            let lines: Vec<Line> = HELP.lines().map(Line::from).collect();
+            let h = lines.len() as u16 + 2;
+            boxed(
+                f,
+                centered(area, 76, h),
+                "Help · any key closes",
+                ACCENT,
+                lines,
+            );
+        }
+        Modal::Message { title, text } => {
+            let mut lines: Vec<Line> = text.lines().map(Line::from).collect();
+            lines.push(Line::default());
+            lines.push(Line::styled("any key closes", dim));
+            let h = lines.len() as u16 + 6;
+            boxed(f, centered(area, 72, h), title, Color::Red, lines);
+        }
+        Modal::Confirm { text, .. } => {
+            let lines = vec![
+                Line::from(text.as_str()),
+                Line::default(),
+                Line::styled("y / Enter: do it    n / Esc: cancel", dim),
+            ];
+            boxed(
+                f,
+                centered(area, 64, 7),
+                "Are you sure?",
+                Color::Yellow,
+                lines,
+            );
+        }
+        Modal::Form {
+            title,
+            fields,
+            focus,
+            error,
+            shown,
+            ..
+        } => {
+            let mut lines = Vec::new();
+            for (i, field) in fields.iter().enumerate() {
+                let value = if field.secret && !shown {
+                    "•".repeat(field.value.chars().count())
+                } else {
+                    field.value.clone()
+                };
+                let here = i == *focus;
+                let label = Span::styled(
+                    format!("{:>9}: ", field.label),
+                    if here {
+                        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(ACCENT)
+                    },
+                );
+                let mut spans = vec![label, Span::raw(value)];
+                if here {
+                    spans.push(Span::raw("▏"));
+                }
+                lines.push(Line::from(spans));
+                if here {
+                    lines.push(Line::styled(format!("           {}", field.hint), dim));
+                }
+            }
+            lines.push(Line::default());
+            if let Some(e) = error {
+                lines.push(Line::from(e.as_str()).yellow());
+            }
+            lines.push(Line::styled(
+                "Tab/↑↓ move  Enter save  Esc cancel  Ctrl-R show key  Ctrl-U clear",
+                dim,
+            ));
+            let h = lines.len() as u16 + 4;
+            boxed(f, centered(area, 76, h), title, ACCENT, lines);
+        }
+        Modal::Pick {
+            title,
+            options,
+            filter,
+            at,
+            ..
+        } => {
+            let visible = Modal::visible(options, filter);
+            let r = centered(area, 72, 20);
+            f.render_widget(Clear, r);
+            let block = Block::bordered()
+                .title(format!(" {title} "))
+                .title_bottom(Line::styled(
+                    " type to filter  ↑↓ move  Enter choose  Esc cancel ",
+                    dim,
+                ))
+                .border_style(Style::new().fg(ACCENT));
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            let [filter_area, list_area] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("filter: ", dim),
+                    Span::raw(filter.as_str()),
+                    Span::raw("▏"),
+                ])),
+                filter_area,
+            );
+            if visible.is_empty() {
+                let note = if filter.is_empty() {
+                    "nothing to choose".to_string()
+                } else {
+                    format!("no match; Enter uses {filter:?} as typed")
+                };
+                f.render_widget(Paragraph::new(Line::styled(note, dim)), list_area);
+                return;
+            }
+            let items: Vec<String> = visible.iter().map(|&i| options[i].1.clone()).collect();
+            let list = List::new(items)
+                .highlight_style(
+                    Style::new()
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▶ ");
+            let mut state = ListState::default().with_selected(Some(*at));
+            f.render_stateful_widget(list, list_area, &mut state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::super::app::tests::{app, press};
+    use super::super::app::{Action, Field, PickFor, Submit};
+    use super::*;
+    use crate::config::ProviderKind;
+    use crate::logins::Login;
+
+    fn render(a: &mut App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, a)).unwrap();
+        format!("{:?}", t.backend().buffer())
+    }
+
+    fn modals() -> Vec<Modal> {
+        vec![
+            Modal::Help,
+            Modal::Message {
+                title: "Oops".into(),
+                text: "it broke\nbadly".into(),
+            },
+            Modal::Confirm {
+                text: "Remove x?".into(),
+                action: Action::RemoveLogin("x".into()),
+            },
+            Modal::Form {
+                title: "New login".into(),
+                fields: vec![Field {
+                    label: "API key",
+                    value: "sk-hidden".into(),
+                    secret: true,
+                    hint: "a hint".into(),
+                }],
+                focus: 0,
+                submit: Submit::Add(ProviderKind::Anthropic),
+                error: Some("bad".into()),
+                shown: false,
+            },
+            Modal::Pick {
+                title: "Model".into(),
+                options: vec![("a".into(), "a".into()), ("b".into(), "b".into())],
+                filter: String::new(),
+                at: 1,
+                what: PickFor::Provider,
+            },
+            Modal::Pick {
+                title: "Model".into(),
+                options: vec![],
+                filter: "zz".into(),
+                at: 0,
+                what: PickFor::Provider,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_tab_and_box_draws_at_any_size() {
+        let dir = tempfile::tempdir().unwrap();
+        for with_db in [true, false] {
+            let sub = dir.path().join(with_db.to_string());
+            std::fs::create_dir_all(&sub).unwrap();
+            let mut a = app(&sub, with_db);
+            a.logins
+                .add(Login {
+                    name: "work".into(),
+                    provider: ProviderKind::Openrouter,
+                    ..Login::default()
+                })
+                .unwrap();
+            for tab in 0..TABS.len() {
+                a.tab = tab;
+                for m in modals().into_iter().map(Some).chain([None]) {
+                    a.modal = m;
+                    for (w, h) in [(120, 40), (30, 8), (1, 1)] {
+                        render(&mut a, w, h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_overview_names_the_model_and_secrets_stay_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path(), true);
+        let screen = render(&mut a, 100, 30);
+        assert!(screen.contains("Test-db"), "{screen}");
+        assert!(screen.contains("no model configured"), "{screen}");
+        assert!(screen.contains("1 insert(s) waiting"), "{screen}");
+
+        a.modal = modals().into_iter().nth(3);
+        let screen = render(&mut a, 100, 30);
+        assert!(!screen.contains("sk-hidden") && screen.contains("•••"));
+
+        a.modal = None;
+        press(&mut a, KeyCode::Char('2'));
+        assert!(render(&mut a, 100, 30).contains("No logins yet"));
+    }
+}

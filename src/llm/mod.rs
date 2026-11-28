@@ -109,6 +109,49 @@ pub fn from_config(cfg: &LlmConfig) -> Result<Box<dyn Provider>> {
     })
 }
 
+/// The model ids the provider offers, as its `/models` listing returns them.
+pub fn list_models(cfg: &LlmConfig) -> Result<Vec<String>> {
+    let base = cfg.base_url.trim_end_matches('/');
+    let key = cfg.api_key();
+    if key.is_none() && cfg.provider.requires_key() {
+        bail!(
+            "no API key: store one with the login or set {}",
+            cfg.api_key_env
+        );
+    }
+    let agent = http_agent();
+    let req = match cfg.provider {
+        ProviderKind::Anthropic => agent
+            .get(format!("{base}/v1/models?limit=1000"))
+            .header("x-api-key", key.unwrap_or_default())
+            .header("anthropic-version", anthropic::API_VERSION),
+        _ => {
+            let req = agent.get(format!("{base}/models"));
+            match key {
+                Some(k) => req.header("authorization", format!("Bearer {k}")),
+                None => req,
+            }
+        }
+    };
+    let mut resp = req.call()?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .with_config()
+        .limit(64 << 20)
+        .read_to_string()?;
+    if !(200..300).contains(&status) {
+        bail!("listing models failed with HTTP {status}: {text}");
+    }
+    let v: Value = serde_json::from_str(&text)?;
+    Ok(v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect())
+}
+
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)

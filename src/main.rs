@@ -2,10 +2,13 @@
 //! LLM agent decide how to organize it in SQLite.
 
 mod agent;
+mod cli;
 mod config;
 mod llm;
+mod logins;
 mod render;
 mod store;
+mod tui;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +18,7 @@ use clap::{Parser, Subcommand};
 
 use agent::{Agent, Mode, Outcome};
 use config::{Config, LlmConfig, ProviderKind, Workspace};
+use logins::Logins;
 use render::Format;
 use store::Store;
 
@@ -50,10 +54,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Create a database in the current directory. The description guides how data is organized.
+    ///
+    /// Without options it uses the default model login (see `tud tui` or `tud cli logins`).
     Init {
         description: Vec<String>,
-        #[arg(long, value_enum, default_value = "anthropic")]
-        provider: ProviderKind,
+        /// Use this model login for the new database.
+        #[arg(long, conflicts_with_all = ["provider", "model", "base_url"])]
+        login: Option<String>,
+        /// Configure a model for this database alone instead of using a login.
+        #[arg(long, value_enum)]
+        provider: Option<ProviderKind>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -100,6 +110,14 @@ enum Cmd {
     },
     /// Show the configuration.
     Config,
+    /// Management commands for scripts and agents (JSON output). See `tud cli --help`.
+    #[command(disable_help_flag = true)]
+    Cli {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// A full-screen interface for managing model logins, the model in use and history.
+    Tui,
     #[command(external_subcommand)]
     Free(Vec<String>),
 }
@@ -130,20 +148,26 @@ fn run(cli: Cli) -> Result<()> {
         Cli::command().print_help()?;
         return Ok(());
     };
-    if let Cmd::Init {
-        description,
-        provider,
-        model,
-        base_url,
-    } = cmd
-    {
-        return init(
-            &cwd,
-            &description.join(" "),
-            *provider,
-            model.clone(),
-            base_url.clone(),
-        );
+    match cmd {
+        Cmd::Init {
+            description,
+            login,
+            provider,
+            model,
+            base_url,
+        } => {
+            return init(
+                &cwd,
+                &description.join(" "),
+                login.clone(),
+                *provider,
+                model.clone(),
+                base_url.clone(),
+            );
+        }
+        Cmd::Cli { args } => std::process::exit(cli::main(args)),
+        Cmd::Tui => return tui::run(&cwd),
+        _ => {}
     }
     let ws = Workspace::discover(&cwd)?;
     let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
@@ -153,7 +177,7 @@ fn run(cli: Cli) -> Result<()> {
         cli: &cli,
     };
     match cmd {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Cli { .. } | Cmd::Tui => unreachable!(),
         Cmd::Insert { input } => app.insert(input),
         Cmd::Select { request } => app.command(Mode::Select, &request.join(" ")),
         Cmd::Delete { request } => app.command(Mode::Delete, &request.join(" ")),
@@ -168,18 +192,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::History { limit } => app.history(*limit),
         Cmd::Undo { op_id, cascade } => {
-            let op = app.store.begin_op("undo", &format!("#{op_id}"), true)?;
-            match op.undo(*op_id, *cascade) {
-                Ok(msg) => {
-                    op.commit(&msg)?;
-                    println!("{}", capitalize(&msg));
-                    Ok(())
-                }
-                Err(e) => {
-                    op.rollback(&e.to_string())?;
-                    Err(e)
-                }
-            }
+            println!("{}", capitalize(&app.store.undo(*op_id, *cascade)?));
+            Ok(())
         }
         Cmd::Prompt {
             action: PromptCmd::Show,
@@ -209,12 +223,20 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Config => {
             print!("{}", toml::to_string_pretty(&app.ws.config)?);
-            let key = if app.ws.config.llm.api_key().is_some() {
-                "found"
-            } else {
-                "not found"
-            };
-            println!("# API key ({}): {key}", app.ws.config.llm.api_key_env);
+            let active = app.active()?;
+            if let Some(login) = &active.login {
+                println!(
+                    "
+# login {login} ({}):",
+                    active.source.key()
+                );
+                print!("{}", toml::to_string_pretty(&active.llm)?);
+            }
+            println!(
+                "# API key ({}): {}",
+                active.llm.api_key_env,
+                logins::key_source(&active.llm)
+            );
             Ok(())
         }
     }
@@ -223,32 +245,44 @@ fn run(cli: Cli) -> Result<()> {
 fn init(
     cwd: &Path,
     description: &str,
-    provider: ProviderKind,
+    login: Option<String>,
+    provider: Option<ProviderKind>,
     model: Option<String>,
     base_url: Option<String>,
 ) -> Result<()> {
+    let logins = Logins::load()?;
+    if let Some(l) = &login {
+        logins.find(l)?;
+    }
+    let own = provider.is_some() || model.is_some() || base_url.is_some();
+    // With no logins at all, fall back to Claude with a key from the environment.
+    let llm = (own || (login.is_none() && logins.default.is_none())).then(|| {
+        let mut llm = LlmConfig::defaults(provider.unwrap_or_default());
+        if let Some(m) = model {
+            llm.model = m;
+        }
+        if let Some(u) = base_url {
+            llm.base_url = u;
+        }
+        llm
+    });
     let name = config::generate_name(description);
-    let mut llm = LlmConfig::defaults(provider);
-    if let Some(m) = model {
-        llm.model = m;
-    }
-    if let Some(u) = base_url {
-        llm.base_url = u;
-    }
     let ws = Workspace::create(
         cwd,
         Config {
             db: format!("{name}.sqlite"),
+            login,
             llm,
         },
     )?;
     let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
     store.init(&name, description)?;
     println!("Database {name} created");
-    if ws.config.llm.provider.requires_key() && ws.config.llm.api_key().is_none() {
+    let active = logins::resolve(Some(&ws.config), &logins)?;
+    if active.llm.provider.requires_key() && active.llm.api_key().is_none() {
         eprintln!(
-            "note: set {} (or add it to ~/.tud/credentials.toml) before querying",
-            ws.config.llm.api_key_env
+            "note: set {} or add a login with `tud tui` before querying",
+            active.llm.api_key_env
         );
     }
     Ok(())
@@ -261,8 +295,12 @@ struct App<'c> {
 }
 
 impl App<'_> {
+    fn active(&self) -> Result<logins::Active> {
+        logins::resolve(Some(&self.ws.config), &Logins::load()?)
+    }
+
     fn provider(&self) -> Result<Box<dyn llm::Provider>> {
-        llm::from_config(&self.ws.config.llm)
+        llm::from_config(&self.active()?.llm)
     }
 
     fn agent<'p>(&self, provider: &'p dyn llm::Provider) -> Result<Agent<'p>> {
@@ -270,7 +308,7 @@ impl App<'_> {
         Ok(Agent::new(
             provider,
             system,
-            self.ws.config.llm.max_turns,
+            self.active()?.llm.max_turns,
             self.cli.verbose,
         ))
     }
