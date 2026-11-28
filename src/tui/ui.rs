@@ -15,9 +15,9 @@ const ACCENT: Color = Color::Cyan;
 const HELP: &str = "\
 tud tui manages the model logins TUD uses and the database in this folder.
 
-A login is a provider, a key and a model, kept in ~/.tud/logins.toml. A
-database uses the login it picked (Enter on the Logins tab), else its own
-config, else the default login (d).
+A login is a provider, a key and a model, kept in ~/.tud/logins.toml with
+its key in the OS keychain. A database uses the login it picked (Enter on
+the Logins tab), else its own config, else the default login (d).
 
 Everywhere
   Tab ←/→ 1-3   switch tabs        ↑/↓ j/k PgUp/PgDn g/G   move

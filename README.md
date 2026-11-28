@@ -99,7 +99,7 @@ $ tud init --provider openrouter --model ~anthropic/claude-opus-latest 'my recip
 
 ### Model logins
 
-A login is a named provider, key and model, kept per user in `~/.tud/logins.toml` (`TUD_HOME` moves it). A database uses the login it picked, else its own `[llm]` table, else the default login, so one login serves every database. Keys never go into a database's `.tud` folder or any command's output.
+A login is a named provider, key and model, kept per user in `~/.tud/logins.toml` (`TUD_HOME` moves it). A database uses the login it picked, else its own `[llm]` table, else the default login, so one login serves every database. Keys are stored in the OS keychain (Windows Credential Manager, macOS Keychain, Secret Service on Linux) under the service `tud`; the file only notes that a login has one, and plain-text keys from older versions move there automatically. On a machine without a keychain, `TUD_NO_KEYCHAIN=1` keeps keys in the file instead. Keys never go into a database's `.tud` folder or any command's output.
 
 `tud tui` is for people: tabs for an overview of the database here, the logins (add, edit, pick a model from the provider's list, use here, make default, remove) and the operation history (undo).
 

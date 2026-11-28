@@ -447,7 +447,7 @@ fn logins_cmd(ctx: &mut Ctx, action: &LoginsCmd) -> Result<(Value, String)> {
                     .join("\n")
             };
             Ok((
-                json!({"count": list.len(), "default": l.default, "path": l.path(), "logins": list}),
+                json!({"count": list.len(), "default": l.default, "path": l.path(), "key_store": l.key_store(), "logins": list}),
                 text,
             ))
         }
@@ -468,6 +468,7 @@ fn logins_cmd(ctx: &mut Ctx, action: &LoginsCmd) -> Result<(Value, String)> {
                 base_url: base_url.clone().unwrap_or_default(),
                 api_key,
                 api_key_env: api_key_env.clone().unwrap_or_default(),
+                in_keychain: false,
             })?;
             if *default {
                 ctx.logins.set_default(name)?;
@@ -563,7 +564,7 @@ fn logins_cmd(ctx: &mut Ctx, action: &LoginsCmd) -> Result<(Value, String)> {
         }
         LoginsCmd::Models { name } => {
             let (login, llm) = match name {
-                Some(n) => (Some(n.clone()), ctx.logins.find(n)?.llm()),
+                Some(n) => (Some(n.clone()), ctx.logins.llm(ctx.logins.find(n)?)),
                 None => {
                     let a = logins::resolve(ctx.ws.as_ref().map(|w| &w.config), &ctx.logins)?;
                     (a.login, a.llm)

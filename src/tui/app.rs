@@ -188,7 +188,7 @@ impl App {
 
     /// Re-reads everything from disk, picking up changes made elsewhere (e.g. by `tud cli`).
     fn refresh(&mut self) -> Result<()> {
-        self.logins = Logins::load_from(self.logins.path())?;
+        self.logins = self.logins.reload()?;
         if let Some(db) = &mut self.db {
             db.ws = Workspace::load(&db.ws.root)?;
         }
@@ -479,6 +479,7 @@ impl App {
                     model: value(2),
                     base_url: value(3),
                     api_key_env: String::new(),
+                    in_keychain: false,
                 })?;
                 self.logins.save()?;
                 Ok(format!("Added {name}"))
@@ -528,7 +529,7 @@ impl App {
         let Some(login) = self.logins.get(&name).cloned() else {
             return;
         };
-        match llm::list_models(&login.llm()) {
+        match llm::list_models(&self.logins.llm(&login)) {
             Ok(models) if !models.is_empty() => {
                 let current = login.llm().model;
                 let at = models.iter().position(|m| *m == current).unwrap_or(0);

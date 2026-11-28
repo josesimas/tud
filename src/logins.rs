@@ -1,7 +1,9 @@
 //! Model logins: a named provider, key and model, kept per user in `~/.tud/logins.toml`.
 //!
 //! A database uses the login its config names, else its own `[llm]` table, else the default
-//! login. Keys stored here never reach a database's config or any command's output.
+//! login. Keys go in the OS keychain (Windows Credential Manager, macOS Keychain, Secret
+//! Service on Linux); the file only notes that a login has one. With `TUD_NO_KEYCHAIN=1` keys
+//! are kept in the file instead. Either way they never reach a database's config or any output.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +13,86 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, LlmConfig, ProviderKind, home_tud_dir};
 
 pub const LOGINS_FILE: &str = "logins.toml";
+const KEYCHAIN_SERVICE: &str = "tud";
+
+/// True when `TUD_NO_KEYCHAIN` is set (to anything but 0).
+fn keychain_off() -> bool {
+    std::env::var("TUD_NO_KEYCHAIN").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
+}
+
+/// Where stored keys live.
+#[derive(Clone, Default)]
+enum Keys {
+    /// In `logins.toml` itself.
+    #[default]
+    File,
+    Keychain,
+    #[cfg(test)]
+    Memory(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>),
+}
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl Keys {
+    fn name(&self) -> &'static str {
+        match self {
+            Keys::File => "file",
+            Keys::Keychain => "keychain",
+            #[cfg(test)]
+            Keys::Memory(_) => "memory",
+        }
+    }
+
+    fn entry(login: &str) -> Result<keyring::Entry> {
+        Ok(keyring::Entry::new(KEYCHAIN_SERVICE, login)?)
+    }
+
+    fn get(&self, login: &str) -> Result<Option<String>> {
+        match self {
+            Keys::File => Ok(None),
+            Keys::Keychain => match Keys::entry(login)?.get_password() {
+                Ok(k) => Ok(Some(k).filter(|k| !k.is_empty())),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+            #[cfg(test)]
+            Keys::Memory(m) => Ok(m.lock().unwrap().get(login).cloned()),
+        }
+    }
+
+    fn set(&self, login: &str, key: &str) -> Result<()> {
+        match self {
+            Keys::File => unreachable!("file keys are kept on the login"),
+            Keys::Keychain => Keys::entry(login)?.set_password(key).context(
+                "storing the key in the OS keychain (TUD_NO_KEYCHAIN=1 keeps keys in logins.toml)",
+            ),
+            #[cfg(test)]
+            Keys::Memory(m) => {
+                m.lock().unwrap().insert(login.into(), key.into());
+                Ok(())
+            }
+        }
+    }
+
+    fn delete(&self, login: &str) -> Result<()> {
+        match self {
+            Keys::File => Ok(()),
+            Keys::Keychain => match Keys::entry(login)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(e.into()),
+            },
+            #[cfg(test)]
+            Keys::Memory(m) => {
+                m.lock().unwrap().remove(login);
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Login {
@@ -22,8 +104,12 @@ pub struct Login {
     /// Empty: the provider's usual endpoint.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_url: String,
+    /// The key itself, only when keys are kept in the file (`TUD_NO_KEYCHAIN`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
+    /// The key is in the OS keychain, under service `tud` and the login's name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_keychain: bool,
     /// Empty: the provider's usual variable (e.g. `ANTHROPIC_API_KEY`), used when no key is stored.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key_env: String,
@@ -37,12 +123,14 @@ impl std::fmt::Debug for Login {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("api_key", &(!self.api_key.is_empty()))
+            .field("in_keychain", &self.in_keychain)
             .field("api_key_env", &self.api_key_env)
             .finish()
     }
 }
 
 impl Login {
+    /// The login's settings. A key in the keychain isn't read here; see [`Logins::llm`].
     pub fn llm(&self) -> LlmConfig {
         let mut llm = LlmConfig::defaults(self.provider);
         if !self.model.is_empty() {
@@ -62,7 +150,11 @@ impl Login {
 
     /// Where the key comes from: "stored", "environment" or "none". Never the key itself.
     pub fn key_source(&self) -> &'static str {
-        key_source(&self.llm())
+        if self.in_keychain {
+            "stored"
+        } else {
+            key_source(&self.llm())
+        }
     }
 }
 
@@ -94,15 +186,84 @@ pub struct Logins {
     pub logins: Vec<Login>,
     #[serde(skip)]
     path: PathBuf,
+    #[serde(skip)]
+    keys: Keys,
 }
 
 impl Logins {
+    /// Loads `~/.tud/logins.toml`, keeping keys in the OS keychain unless `TUD_NO_KEYCHAIN`.
     pub fn load() -> Result<Logins> {
         let dir = home_tud_dir().context("can't find the home directory (set TUD_HOME)")?;
-        Logins::load_from(&dir.join(LOGINS_FILE))
+        let mut logins = Logins::load_from(&dir.join(LOGINS_FILE))?;
+        if !keychain_off() {
+            logins.keys = Keys::Keychain;
+            logins.migrate();
+        }
+        Ok(logins)
     }
 
-    /// Loads `path`, or an empty set if it doesn't exist yet.
+    /// Loads the file again, keeping where keys live.
+    pub fn reload(&self) -> Result<Logins> {
+        let mut logins = Logins::load_from(&self.path)?;
+        logins.keys = self.keys.clone();
+        logins.migrate();
+        Ok(logins)
+    }
+
+    /// Moves keys still written in the file into the keychain. Best effort: a key that can't
+    /// be moved stays in the file and keeps working.
+    fn migrate(&mut self) {
+        if matches!(self.keys, Keys::File) {
+            return;
+        }
+        let mut moved = false;
+        for login in &mut self.logins {
+            if !login.api_key.is_empty() && self.keys.set(&login.name, &login.api_key).is_ok() {
+                login.api_key.clear();
+                login.in_keychain = true;
+                moved = true;
+            }
+        }
+        if moved {
+            let _ = self.save();
+        }
+    }
+
+    /// Where stored keys live: "keychain" or "file".
+    pub fn key_store(&self) -> &'static str {
+        self.keys.name()
+    }
+
+    /// The login's settings with its stored key, reading the keychain if that's where it is.
+    pub fn llm(&self, login: &Login) -> LlmConfig {
+        let mut llm = login.llm();
+        if login.in_keychain {
+            llm.key = self.keys.get(&login.name).ok().flatten();
+        }
+        llm
+    }
+
+    /// Stores (or, if empty, forgets) the key of login `idx`.
+    fn store_key(&mut self, idx: usize, key: String) -> Result<()> {
+        let login = &mut self.logins[idx];
+        if key.is_empty() {
+            if login.in_keychain {
+                self.keys.delete(&login.name)?;
+            }
+            login.api_key.clear();
+            login.in_keychain = false;
+        } else if matches!(self.keys, Keys::File) {
+            login.api_key = key;
+            login.in_keychain = false;
+        } else {
+            self.keys.set(&login.name, &key)?;
+            login.api_key.clear();
+            login.in_keychain = true;
+        }
+        Ok(())
+    }
+
+    /// Loads `path`, or an empty set if it doesn't exist yet. Keys stay in the file.
     pub fn load_from(path: &Path) -> Result<Logins> {
         let mut logins: Logins = match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -144,27 +305,27 @@ impl Logins {
         }
     }
 
-    fn find_mut(&mut self, name: &str) -> Result<&mut Login> {
-        match self.logins.iter_mut().find(|l| l.name == name) {
-            Some(l) => Ok(l),
-            None => bail!("no login named {name:?}"),
-        }
-    }
-
     pub fn is_default(&self, name: &str) -> bool {
         self.default.as_deref() == Some(name)
     }
 
     /// Adds a login. The first one becomes the default.
-    pub fn add(&mut self, login: Login) -> Result<()> {
+    pub fn add(&mut self, mut login: Login) -> Result<()> {
         check_name(&login.name)?;
         if self.get(&login.name).is_some() {
             bail!("a login named {:?} already exists", login.name);
         }
-        if self.logins.is_empty() {
-            self.default = Some(login.name.clone());
-        }
+        let key = std::mem::take(&mut login.api_key);
+        login.in_keychain = false;
+        let name = login.name.clone();
         self.logins.push(login);
+        if let Err(e) = self.store_key(self.logins.len() - 1, key) {
+            self.logins.pop();
+            return Err(e);
+        }
+        if self.logins.len() == 1 {
+            self.default = Some(name);
+        }
         Ok(())
     }
 
@@ -177,15 +338,23 @@ impl Logins {
                 bail!("a login named {new:?} already exists");
             }
         }
-        let login = self.find_mut(name)?;
+        let Some(idx) = self.logins.iter().position(|l| l.name == name) else {
+            bail!("no login named {name:?}");
+        };
+        if let Some(new) = &change.rename
+            && new != name
+            && self.logins[idx].in_keychain
+            && let Some(key) = self.keys.get(name)?
+        {
+            self.keys.set(new, &key)?;
+            self.keys.delete(name)?;
+        }
+        let login = &mut self.logins[idx];
         if let Some(v) = change.model {
             login.model = v;
         }
         if let Some(v) = change.base_url {
             login.base_url = v;
-        }
-        if let Some(v) = change.api_key {
-            login.api_key = v;
         }
         if let Some(v) = change.api_key_env {
             login.api_key_env = v;
@@ -196,6 +365,9 @@ impl Logins {
                 self.default = Some(new);
             }
         }
+        if let Some(key) = change.api_key {
+            self.store_key(idx, key)?;
+        }
         Ok(())
     }
 
@@ -204,6 +376,9 @@ impl Logins {
         self.find(name)?;
         let idx = self.logins.iter().position(|l| l.name == name).unwrap();
         let removed = self.logins.remove(idx);
+        if removed.in_keychain {
+            self.keys.delete(name)?;
+        }
         if self.is_default(name) {
             self.default = self.logins.first().map(|l| l.name.clone());
         }
@@ -274,7 +449,7 @@ pub fn resolve(config: Option<&Config>, logins: &Logins) -> Result<Active> {
             format!("no login named {name:?} (this database's config names it; pick another)")
         })?;
         return Ok(Active {
-            llm: login.llm(),
+            llm: logins.llm(login),
             login: Some(name.to_string()),
             source: Source::Database,
         });
@@ -290,7 +465,7 @@ pub fn resolve(config: Option<&Config>, logins: &Logins) -> Result<Active> {
         && let Some(login) = logins.get(name)
     {
         return Ok(Active {
-            llm: login.llm(),
+            llm: logins.llm(login),
             login: Some(name.clone()),
             source: Source::Default,
         });
@@ -358,6 +533,65 @@ mod tests {
             llm: Some(job.llm()),
         };
         assert!(!toml::to_string(&cfg).unwrap().contains("sk-secret"));
+    }
+
+    #[test]
+    fn keychain_keys_stay_out_of_the_file_and_follow_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOGINS_FILE);
+        // A file from before the keychain, with a key written in it.
+        std::fs::write(
+            &path,
+            "[[login]]\nname = \"old\"\nprovider = \"anthropic\"\napi_key = \"sk-old\"\n",
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let mut l = Logins::load_from(&path).unwrap();
+        l.keys = Keys::Memory(store.clone());
+        l.migrate();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("sk-old") && text.contains("in_keychain = true"),
+            "{text}"
+        );
+        assert_eq!(l.llm(l.find("old").unwrap()).key.as_deref(), Some("sk-old"));
+
+        l.add(Login {
+            api_key: "sk-new".into(),
+            ..login("new", ProviderKind::Openrouter)
+        })
+        .unwrap();
+        l.save().unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-new"));
+        assert_eq!(l.find("new").unwrap().key_source(), "stored");
+
+        l.edit(
+            "new",
+            LoginChange {
+                rename: Some("newer".into()),
+                ..LoginChange::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            store.lock().unwrap().get("newer").map(String::as_str),
+            Some("sk-new")
+        );
+        assert!(!store.lock().unwrap().contains_key("new"));
+
+        l.edit(
+            "newer",
+            LoginChange {
+                api_key: Some(String::new()),
+                ..LoginChange::default()
+            },
+        )
+        .unwrap();
+        assert!(!l.find("newer").unwrap().in_keychain);
+        assert!(!store.lock().unwrap().contains_key("newer"));
+
+        l.remove("old").unwrap();
+        assert!(store.lock().unwrap().is_empty());
     }
 
     #[test]
