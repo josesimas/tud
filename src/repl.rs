@@ -1,9 +1,9 @@
-//! `tud` on its own: an interactive prompt, like Python's.
+//! `tud -i`: an interactive prompt, like Python's.
 //!
 //! Each line is a tud command without the `tud` and without quoting: `select all employees with
 //! surname Smith, smiths.csv`, `undo 5`, `cache clear --match smith`. A line that doesn't start
 //! with a command is a free-form request. Lines read from a pipe (`tud < steps.txt`) run one
-//! after another, stopping at the first that fails.
+//! after another (`tud -i < steps.txt`), stopping at the first that fails.
 
 use std::io::{BufRead, IsTerminal};
 

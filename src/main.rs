@@ -36,6 +36,9 @@ use store::Store;
     after_help = "Any other text is treated as a free-form request, e.g. tud 'who are my top customers?'"
 )]
 struct Cli {
+    /// Start an interactive prompt where each line is a tud command (`help` lists them).
+    #[arg(short, long)]
+    interpreter: bool,
     /// Show every tool call the agent makes.
     #[arg(short, long, global = true)]
     verbose: bool,
@@ -190,9 +193,13 @@ enum PromptCmd {
 
 fn main() {
     let cli = Cli::parse();
-    // `tud` on its own (options aside) is an interactive prompt.
-    let result = if cli.cmd.is_none() {
-        repl::main(std::env::args().skip(1).collect())
+    let result = if cli.interpreter {
+        // The other options given with -i apply to every line.
+        let flags = std::env::args()
+            .skip(1)
+            .filter(|a| a != "-i" && a != "--interpreter")
+            .collect();
+        repl::main(flags)
     } else {
         run(cli, false)
     };

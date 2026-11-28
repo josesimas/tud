@@ -76,10 +76,10 @@ Large files report their progress as they load. Files already loaded with the sa
 
 ### Interactive use
 
-Run `tud` on its own for a prompt, like Python's. Type commands without `tud` in front and without quotes; anything that isn't a command is a free-form request:
+Run `tud -i` (or `tud --interpreter`) for a prompt, like Python's. Type commands without `tud` in front and without quotes; anything that isn't a command is a free-form request:
 
 ```console
-$ tud
+$ tud -i
 TUD 0.1.0. Type a command or just ask; help lists the commands, Ctrl-D leaves.
 Database CRM-ERP-hrume, model claude-opus-5-5 via anthropic.
 CRM-ERP-hrume> insert Bob Smith joined sales today
@@ -91,9 +91,9 @@ CRM-ERP-hrume> who's been with us longest?
 CRM-ERP-hrume> undo 5
 ```
 
-The prompt shows the database in use; `cd` moves to another folder (and so another database). Options go in front of a line (`-v select ...`), or after `tud` to apply to every line. Arrow keys recall earlier lines, also from earlier sessions (kept in `~/.tud/history.txt`), and Tab completes commands and file names. `help` lists the commands and `exit` or Ctrl-D leaves.
+The prompt shows the database in use; `cd` moves to another folder (and so another database). Options go in front of a line (`-v select ...`), or after `tud -i` to apply to every line. Arrow keys recall earlier lines, also from earlier sessions (kept in `~/.tud/history.txt`), and Tab completes commands and file names. `help` lists the commands and `exit` or Ctrl-D leaves.
 
-Lines can also come from a file: `tud < steps.txt` runs them in order (blank lines and `#` comments are skipped) and stops at the first one that fails.
+Lines can also come from a file: `tud -i < steps.txt` runs them in order (blank lines and `#` comments are skipped) and stops at the first one that fails.
 
 ## How it works
 
