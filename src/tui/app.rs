@@ -728,6 +728,7 @@ pub mod tests {
                     db: "t.sqlite".into(),
                     login: None,
                     llm: None,
+                    cache: Default::default(),
                 },
             )
             .unwrap();

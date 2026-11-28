@@ -3,13 +3,26 @@
 
 mod tools;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use anyhow::{Result, bail};
 
 use crate::llm::{Block, Message, Provider, Role, StopReason, Usage};
 use crate::store::{Op, Store};
+
+/// Loads a structured blob into a table, as the `bulk_load` tool does.
+pub fn bulk_load(op: &Op, input: &serde_json::Value) -> Result<String> {
+    tools::bulk_load(op, input)
+}
+
+/// A tool call the agent made, for working out what its result depended on.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub name: String,
+    pub input: serde_json::Value,
+    pub is_error: bool,
+}
 
 pub const BASE_PROMPT: &str = include_str!("../../prompts/system.md");
 
@@ -73,6 +86,7 @@ pub struct Agent<'a> {
     usage: Cell<Usage>,
     /// Organize only these blobs, not every pending one.
     only: Option<Vec<i64>>,
+    trace: RefCell<Vec<Call>>,
 }
 
 impl<'a> Agent<'a> {
@@ -84,7 +98,13 @@ impl<'a> Agent<'a> {
             verbose,
             usage: Cell::new(Usage::default()),
             only: None,
+            trace: RefCell::new(Vec::new()),
         }
+    }
+
+    /// The tool calls of the last run.
+    pub fn trace(&self) -> Vec<Call> {
+        self.trace.borrow().clone()
     }
 
     /// Limits an organize pass to these blobs.
@@ -101,6 +121,7 @@ impl<'a> Agent<'a> {
         let store = op.store();
         let defs = tools::definitions(mode);
         let only = self.only.as_deref();
+        self.trace.borrow_mut().clear();
         let mut messages = vec![Message::user_text(first_message(
             store, mode, request, is_sql, only,
         )?)];
@@ -160,6 +181,11 @@ impl<'a> Agent<'a> {
                     }
                     Err(e) => (format!("{e:#}"), true),
                 };
+                self.trace.borrow_mut().push(Call {
+                    name: name.clone(),
+                    input: input.clone(),
+                    is_error,
+                });
                 if self.verbose {
                     let tag = if is_error { "error" } else { "ok" };
                     eprintln!("tud< {tag}: {}", abbreviate(&content, 400));

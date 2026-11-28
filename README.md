@@ -147,3 +147,32 @@ $ tud -v delete '...'   # show every tool call the agent makes
 
 Every command runs in one transaction and is journaled as a SQLite session changeset, so any data change can be reverted precisely. Commands that change the schema also keep a snapshot in `.tud/snapshots/`.
 
+
+## The cache
+
+TUD remembers work the model did and reuses it while nothing it depended on has changed, so repeating a request costs no model call:
+
+- **Answers.** A repeated `select` (or a free-form question that changed nothing) reuses the SQL the model wrote. That SQL runs again every time, so new rows show up; the answer only has to be worked out again when the tables it reads change shape. If the model looked at rows to work out its answer (say, to find the newest customer), the answer also expires when those tables' rows change. Requests that differ only in spacing or a trailing `?` count as the same.
+- **File layouts.** A CSV or TSV with exactly the same header as one organized before (`orders_jan.csv`, then `orders_feb.csv`) is loaded into the same table with the same column mapping, without the model. Loads that also changed rows with SQL, or filled a column with a constant (often taken from the file name), aren't reused.
+
+An entry also expires when the system prompt, the database description or the saved notes change, when it gets older than 30 days, and when you `correct` the answer it gave. Undoing a change counts as a change.
+
+```console
+$ tud cache                     # entries, what they depend on, and whether they still hold
+$ tud cache clear               # forget everything (also: tud cache expire)
+$ tud cache clear 4 7           # forget entries 4 and 7
+$ tud cache clear --match smith # forget entries whose request mentions smith
+$ tud cache prune               # forget only the entries that no longer hold
+$ tud --no-cache select '...'   # ask the model anyway; its answer replaces the saved one
+```
+
+The limits live in `.tud/config.toml`:
+
+```toml
+[cache]
+enabled = true
+max_age_days = 30     # 0: no age limit
+max_entries = 1000    # least recently used go first
+```
+
+Agents can use `tud cli cache list|clear|prune` for the same in JSON. Changes made to the database file outside TUD aren't tracked; run `tud cache clear` after those.

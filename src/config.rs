@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::cache::CacheConfig;
+
 pub const TUD_DIR: &str = ".tud";
 pub const CONFIG_FILE: &str = "config.toml";
 pub const SYSTEM_OVERRIDE: &str = "system.md";
@@ -154,6 +156,9 @@ pub struct Config {
     /// A model configured for this database alone. Without it or `login`, the default login is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmConfig>,
+    /// Reusing the model's earlier work; see `cache.rs`.
+    #[serde(default, skip_serializing_if = "CacheConfig::is_default")]
+    pub cache: CacheConfig,
 }
 
 /// A directory containing `.tud/config.toml` and the database file.
@@ -328,6 +333,7 @@ mod tests {
             db: "x".into(),
             login: None,
             llm: Some(or),
+            cache: Default::default(),
         })
         .unwrap();
         assert!(text.contains("provider = \"openrouter\""), "{text}");
@@ -340,6 +346,7 @@ mod tests {
             db: "x.sqlite".into(),
             login: Some("work".into()),
             llm: Some(LlmConfig::defaults(ProviderKind::Anthropic)),
+            cache: Default::default(),
         };
         Workspace::create(dir.path(), cfg).unwrap();
         let sub = dir.path().join("a/b");

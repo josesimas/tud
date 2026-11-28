@@ -2,6 +2,7 @@
 //! command, recorded as a session changeset) and undo.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -58,6 +59,30 @@ CREATE TABLE IF NOT EXISTS _tud_notes (
     ts   TEXT NOT NULL DEFAULT (datetime('now')),
     note TEXT NOT NULL
 );
+-- The operation that last changed each user table's rows.
+CREATE TABLE IF NOT EXISTS _tud_table_versions (
+    name    TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
+-- Work the model did that can be reused while what it depended on is unchanged.
+CREATE TABLE IF NOT EXISTS _tud_cache (
+    id           INTEGER PRIMARY KEY,
+    kind         TEXT NOT NULL,           -- 'answer' or 'layout'
+    mode         TEXT NOT NULL,           -- the verb it answers, e.g. 'select'
+    key          TEXT NOT NULL,           -- the normalized request, or a file's header
+    request      TEXT NOT NULL,           -- as the person first wrote it, for listings
+    prompt_hash  TEXT NOT NULL,
+    tables       TEXT NOT NULL,           -- JSON array of the tables it depends on
+    schema_hash  TEXT NOT NULL,           -- of those tables
+    data         TEXT,                    -- JSON {table: version}; NULL if only the schema matters
+    result       TEXT NOT NULL,           -- JSON
+    op_id        INTEGER,                 -- the operation that made it
+    last_op      INTEGER,                 -- the operation that last used it
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    last_used_at TEXT,
+    hits         INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (kind, mode, key)
+);
 "#;
 
 const SCHEMA_VERSION: &str = "1";
@@ -83,7 +108,33 @@ pub struct Store {
     guard: Arc<AtomicBool>,
     /// Set by the authorizer whenever a schema-changing statement is prepared.
     ddl_seen: Arc<AtomicBool>,
+    /// While set, the user tables that guarded statements read.
+    reads: Reads,
     snapshot_dir: PathBuf,
+}
+
+type Reads = Arc<std::sync::Mutex<Option<BTreeSet<String>>>>;
+
+/// A cache entry as stored; `cache.rs` decides whether it still holds.
+#[derive(Debug, Clone)]
+pub struct CacheRow {
+    pub id: i64,
+    pub kind: String,
+    pub mode: String,
+    pub key: String,
+    pub request: String,
+    pub prompt_hash: String,
+    pub tables: Vec<String>,
+    pub schema_hash: String,
+    pub data: Option<BTreeMap<String, i64>>,
+    pub result: String,
+    pub op_id: Option<i64>,
+    pub last_op: Option<i64>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+    pub hits: i64,
+    /// Older than the age limit given to `cache_rows`.
+    pub old: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -145,14 +196,16 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let guard = Arc::new(AtomicBool::new(false));
         let ddl_seen = Arc::new(AtomicBool::new(false));
-        let (g, d) = (guard.clone(), ddl_seen.clone());
-        conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize(&g, &d, ctx)))?;
+        let reads: Reads = Arc::default();
+        let (g, d, r) = (guard.clone(), ddl_seen.clone(), reads.clone());
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize(&g, &d, &r, ctx)))?;
         conn.execute_batch(SCHEMA)?;
         std::fs::create_dir_all(&snapshot_dir)?;
         Ok(Store {
             conn,
             guard,
             ddl_seen,
+            reads,
             snapshot_dir,
         })
     }
@@ -195,6 +248,154 @@ impl Store {
         out
     }
 
+    // ---------------------------------------------------------------- cache support
+
+    /// Starts noting which user tables guarded statements read (the agent's and final queries).
+    pub fn start_reads(&self) {
+        *self.reads.lock().unwrap() = Some(BTreeSet::new());
+    }
+
+    /// The tables read since `start_reads`, and stops noting them.
+    pub fn take_reads(&self) -> BTreeSet<String> {
+        self.reads.lock().unwrap().take().unwrap_or_default()
+    }
+
+    /// The tables a read-only statement reads, found by preparing it.
+    pub fn tables_read_by(&self, sql: &str) -> Result<BTreeSet<String>> {
+        let outer = self.reads.lock().unwrap().replace(BTreeSet::new());
+        let prepared = self.guarded(|| Ok(self.conn.prepare(sql).map(|_| ())?));
+        let tables = std::mem::replace(&mut *self.reads.lock().unwrap(), outer).unwrap_or_default();
+        prepared?;
+        Ok(tables)
+    }
+
+    /// The version of each table's rows: the operation that last changed them (0: never).
+    pub fn table_versions(&self, tables: &[String]) -> Result<BTreeMap<String, i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT version FROM _tud_table_versions WHERE name = ?1")?;
+        let mut out = BTreeMap::new();
+        for t in tables {
+            let v: Option<i64> = stmt.query_row([t], |r| r.get(0)).optional()?;
+            out.insert(t.clone(), v.unwrap_or(0));
+        }
+        Ok(out)
+    }
+
+    /// The `CREATE` statements of these tables (and their indexes), "missing" for absent ones.
+    pub fn schema_of(&self, tables: &[String]) -> Result<String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_concat(sql, ';') FROM (SELECT sql FROM sqlite_master
+             WHERE tbl_name = ?1 AND sql IS NOT NULL ORDER BY type DESC, name)",
+        )?;
+        let mut out = String::new();
+        for t in tables {
+            let sql: Option<String> = stmt.query_row([t], |r| r.get(0))?;
+            out.push_str(&format!("{t}={}\n", sql.as_deref().unwrap_or("missing")));
+        }
+        Ok(out)
+    }
+
+    /// Cache rows matching `cond`; `old` is set on those older than `max_age_days` (0: never).
+    pub fn cache_rows(
+        &self,
+        cond: &str,
+        args: &[&dyn rusqlite::ToSql],
+        max_age_days: u32,
+    ) -> Result<Vec<CacheRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, kind, mode, key, request, prompt_hash, tables, schema_hash, data, result,
+                    op_id, last_op, created_at, last_used_at, hits,
+                    ?{} > 0 AND created_at < datetime('now', '-' || ?{} || ' days')
+             FROM _tud_cache WHERE {cond} ORDER BY id",
+            args.len() + 1,
+            args.len() + 1
+        ))?;
+        let mut all: Vec<&dyn rusqlite::ToSql> = args.to_vec();
+        all.push(&max_age_days);
+        let rows = stmt.query_map(&all[..], |r| {
+            let tables: String = r.get(6)?;
+            let data: Option<String> = r.get(8)?;
+            Ok(CacheRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                mode: r.get(2)?,
+                key: r.get(3)?,
+                request: r.get(4)?,
+                prompt_hash: r.get(5)?,
+                tables: serde_json::from_str(&tables).unwrap_or_default(),
+                schema_hash: r.get(7)?,
+                data: data.and_then(|d| serde_json::from_str(&d).ok()),
+                result: r.get(9)?,
+                op_id: r.get(10)?,
+                last_op: r.get(11)?,
+                created_at: r.get(12)?,
+                last_used_at: r.get(13)?,
+                hits: r.get(14)?,
+                old: r.get(15)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Adds or replaces the entry for (kind, mode, key), keeping at most `max_entries`
+    /// (the least recently used go first).
+    pub fn cache_put(&self, row: &CacheRow, max_entries: usize) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO _tud_cache(kind, mode, key, request, prompt_hash, tables, schema_hash,
+                                    data, result, op_id, last_op)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(kind, mode, key) DO UPDATE SET
+                request = excluded.request, prompt_hash = excluded.prompt_hash,
+                tables = excluded.tables, schema_hash = excluded.schema_hash, data = excluded.data,
+                result = excluded.result, op_id = excluded.op_id, last_op = excluded.last_op,
+                created_at = datetime('now'), last_used_at = NULL, hits = 0",
+            params![
+                row.kind,
+                row.mode,
+                row.key,
+                row.request,
+                row.prompt_hash,
+                serde_json::to_string(&row.tables)?,
+                row.schema_hash,
+                row.data.as_ref().map(serde_json::to_string).transpose()?,
+                row.result,
+                row.op_id,
+            ],
+        )?;
+        let id = self.conn.query_row(
+            "SELECT id FROM _tud_cache WHERE kind = ?1 AND mode = ?2 AND key = ?3",
+            params![row.kind, row.mode, row.key],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "DELETE FROM _tud_cache WHERE id IN (SELECT id FROM _tud_cache
+                ORDER BY coalesce(last_used_at, created_at) DESC, id DESC LIMIT -1 OFFSET ?1)",
+            [max_entries as i64],
+        )?;
+        Ok(id)
+    }
+
+    /// Records that operation `op_id` was served from entry `id`.
+    pub fn cache_used(&self, id: i64, op_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE _tud_cache SET hits = hits + 1, last_used_at = datetime('now'), last_op = ?2
+             WHERE id = ?1",
+            params![id, op_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn cache_delete(&self, ids: &[i64]) -> Result<usize> {
+        let mut n = 0;
+        for id in ids {
+            n += self
+                .conn
+                .execute("DELETE FROM _tud_cache WHERE id = ?1", [id])?;
+        }
+        Ok(n)
+    }
+
     // ---------------------------------------------------------------- blobs
 
     /// Stores raw input as a pending blob and records the insert as an operation.
@@ -229,6 +430,20 @@ impl Store {
 
     pub fn pending_blobs(&self) -> Result<Vec<BlobInfo>> {
         self.blobs_where("status = 'pending'")
+    }
+
+    /// Which of these blobs are organized.
+    pub fn organized_blobs(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM _tud_blobs WHERE id = ?1 AND status = 'organized'")?;
+        let mut out = Vec::new();
+        for id in ids {
+            if stmt.exists([id])? {
+                out.push(*id);
+            }
+        }
+        Ok(out)
     }
 
     /// Blobs the agent gave up on, with its reason.
@@ -490,6 +705,7 @@ impl Store {
             session: RefCell::new(session),
             snapshot,
             had_ddl: Cell::new(false),
+            restored: Cell::new(false),
             rows_changed: Cell::new(0),
             statements: RefCell::new(Vec::new()),
             done: Cell::new(false),
@@ -528,6 +744,8 @@ pub struct Op<'s> {
     session: RefCell<Option<Session<'s>>>,
     snapshot: Option<PathBuf>,
     had_ddl: Cell<bool>,
+    /// User tables were restored from a snapshot, which no changeset records.
+    restored: Cell<bool>,
     rows_changed: Cell<i64>,
     statements: RefCell<Vec<String>>,
     done: Cell<bool>,
@@ -714,6 +932,7 @@ impl<'s> Op<'s> {
                 })?;
             restore_user_tables(conn, &snapshot)?;
             self.had_ddl.set(true);
+            self.restored.set(true);
             let mut ids = vec![target];
             ids.extend(&later);
             for id in &ids {
@@ -775,6 +994,11 @@ impl<'s> Op<'s> {
         Ok(())
     }
 
+    /// Whether this operation has changed any rows or the schema so far.
+    pub fn changed(&self) -> bool {
+        self.rows_changed.get() > 0 || self.had_ddl.get()
+    }
+
     pub fn commit(self, summary: &str) -> Result<()> {
         self.done.set(true);
         let conn = &self.store.conn;
@@ -782,6 +1006,18 @@ impl<'s> Op<'s> {
             let mut changeset = Vec::new();
             session.changeset_strm(&mut changeset)?;
             let had_ddl = self.had_ddl.get();
+            // New versions for the tables whose rows changed (all of them after a restore).
+            let mut changed = changeset_tables(&changeset)?;
+            if self.restored.get() {
+                changed.extend(self.store.user_tables()?);
+            }
+            for t in &changed {
+                conn.execute(
+                    "INSERT INTO _tud_table_versions(name, version) VALUES (?1, ?2)
+                     ON CONFLICT(name) DO UPDATE SET version = excluded.version",
+                    params![t, self.id],
+                )?;
+            }
             conn.execute(
                 "INSERT INTO _tud_journal(op_id, changeset, had_ddl, snapshot, rows_changed, statements)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -836,13 +1072,41 @@ impl Drop for Op<'_> {
     }
 }
 
-fn authorize(guard: &AtomicBool, ddl_seen: &AtomicBool, ctx: AuthContext<'_>) -> Authorization {
+/// The tables a changeset touches.
+fn changeset_tables(changeset: &[u8]) -> Result<BTreeSet<String>> {
+    use rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
+    let mut out = BTreeSet::new();
+    if changeset.is_empty() {
+        return Ok(out);
+    }
+    let input: &mut dyn std::io::Read = &mut &changeset[..];
+    let mut items = rusqlite::session::ChangesetIter::start_strm(&input)?;
+    while let Some(item) = items.next()? {
+        out.insert(item.op()?.table_name().to_string());
+    }
+    Ok(out)
+}
+
+fn authorize(
+    guard: &AtomicBool,
+    ddl_seen: &AtomicBool,
+    reads: &Reads,
+    ctx: AuthContext<'_>,
+) -> Authorization {
     use AuthAction::*;
     if !guard.load(Ordering::SeqCst) {
         return Authorization::Allow;
     }
     let internal_write = |t: &str| t.starts_with("_tud_");
     match ctx.action {
+        Read { table_name, .. } => {
+            if !is_internal(table_name)
+                && let Some(set) = reads.lock().unwrap().as_mut()
+            {
+                set.insert(table_name.to_string());
+            }
+            Authorization::Allow
+        }
         Insert { table_name } | Delete { table_name } | Update { table_name, .. }
             if internal_write(table_name) =>
         {

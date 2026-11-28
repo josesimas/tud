@@ -381,7 +381,7 @@ enum Src {
     Const(Value),
 }
 
-fn bulk_load(op: &Op, input: &Json) -> Result<String> {
+pub fn bulk_load(op: &Op, input: &Json) -> Result<String> {
     let blob_id = int_arg(input, "blob_id")?;
     let table = str_arg(input, "table")?;
     let mapping = input["columns"]

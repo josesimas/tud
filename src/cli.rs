@@ -15,6 +15,7 @@ use crate::config::{LlmConfig, ProviderKind, Workspace};
 use crate::llm;
 use crate::logins::{self, Login, LoginChange, Logins};
 use crate::store::Store;
+use crate::{agent, cache};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -65,6 +66,27 @@ enum Thing {
         #[arg(long)]
         cascade: bool,
     },
+    /// The answers and file layouts reused instead of asking the model again.
+    Cache {
+        #[command(subcommand)]
+        action: CacheCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CacheCmd {
+    /// json: {"enabled", "max_age_days", "entries": [{"id", "kind", "mode", "request",
+    /// "tables", "depends_on_rows", "hits", "created_at", "last_used_at", "stale": null|"why"}]}
+    List,
+    /// Forget the ids given, those matching --match, or all. json: {"forgotten"}
+    #[command(alias = "expire")]
+    Clear {
+        ids: Vec<i64>,
+        #[arg(long = "match")]
+        pattern: Option<String>,
+    },
+    /// Forget the entries that no longer hold. json: {"forgotten"}
+    Prune,
 }
 
 #[derive(Subcommand, Debug)]
@@ -230,7 +252,60 @@ pub fn exec(args: &Args, ctx: &mut Ctx) -> Result<(Value, String)> {
             Ok((json!({"undone": op_id, "message": msg}), msg))
         }
         Thing::Logins { action } => logins_cmd(ctx, action),
+        Thing::Cache { action } => cache_cmd(ctx, action),
     }
+}
+
+fn cache_cmd(ctx: &Ctx, action: &CacheCmd) -> Result<(Value, String)> {
+    let ws = ctx.ws()?;
+    let store = ctx.store()?;
+    let cfg = &ws.config.cache;
+    let prompt_hash = cache::fingerprint(&agent::system_prompt(&store, &ws.system_override())?);
+    let n = match action {
+        CacheCmd::List => {
+            let entries = cache::entries(&store, cfg, &prompt_hash)?;
+            let text = entries
+                .iter()
+                .map(|(r, why)| {
+                    format!(
+                        "#{} {} {}: {} [{} use(s); {}]",
+                        r.id,
+                        r.mode,
+                        r.kind,
+                        r.request,
+                        r.hits,
+                        why.as_deref().unwrap_or("ok")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                );
+            let list: Vec<Value> = entries
+                .iter()
+                .map(|(r, why)| {
+                    json!({
+                        "id": r.id, "kind": r.kind, "mode": r.mode, "request": r.request,
+                        "tables": r.tables, "depends_on_rows": r.data.is_some(), "hits": r.hits,
+                        "created_at": r.created_at, "last_used_at": r.last_used_at,
+                        "made_by_op": r.op_id, "last_op": r.last_op, "stale": why,
+                    })
+                })
+                .collect();
+            return Ok((
+                json!({"enabled": cfg.enabled, "max_age_days": cfg.max_age_days, "entries": list}),
+                if text.is_empty() {
+                    "nothing cached yet".into()
+                } else {
+                    text
+                },
+            ));
+        }
+        CacheCmd::Clear { ids, pattern } => cache::clear(&store, ids, pattern.as_deref())?,
+        CacheCmd::Prune => cache::prune(&store, cfg, &prompt_hash)?,
+    };
+    Ok((json!({"forgotten": n}), format!("forgot {n} cache entries")))
 }
 
 fn active_json(active: &logins::Active) -> Value {
@@ -594,6 +669,7 @@ mod tests {
                     db: "t.sqlite".into(),
                     login: None,
                     llm: None,
+                    cache: Default::default(),
                 },
             )
             .unwrap();

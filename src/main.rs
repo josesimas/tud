@@ -2,6 +2,7 @@
 //! LLM agent decide how to organize it in SQLite.
 
 mod agent;
+mod cache;
 mod cli;
 mod config;
 mod llm;
@@ -48,6 +49,9 @@ struct Cli {
     /// Output format for query results.
     #[arg(long, global = true, value_enum)]
     format: Option<Format>,
+    /// Ask the model even if an earlier answer could be reused (the new answer replaces it).
+    #[arg(long, global = true)]
+    no_cache: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -118,6 +122,11 @@ enum Cmd {
         #[arg(long)]
         cascade: bool,
     },
+    /// List or clear the answers and file layouts TUD reuses instead of asking the model again.
+    Cache {
+        #[command(subcommand)]
+        action: Option<CacheCmd>,
+    },
     /// Show or dump the agent's system prompt.
     Prompt {
         #[command(subcommand)]
@@ -135,6 +144,22 @@ enum Cmd {
     Tui,
     #[command(external_subcommand)]
     Free(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    /// Show every entry and whether it still holds (the default).
+    List,
+    /// Forget entries: the ids given, those matching --match, or all of them.
+    #[command(alias = "expire")]
+    Clear {
+        ids: Vec<i64>,
+        /// Only entries whose request contains this text (case-insensitive).
+        #[arg(long = "match")]
+        pattern: Option<String>,
+    },
+    /// Forget the entries that no longer hold (they would be asked again anyway).
+    Prune,
 }
 
 #[derive(Subcommand)]
@@ -190,6 +215,7 @@ fn run(cli: Cli) -> Result<()> {
         ws,
         store,
         cli: &cli,
+        provider: Default::default(),
     };
     match cmd {
         Cmd::Init { .. } | Cmd::Cli { .. } | Cmd::Tui => unreachable!(),
@@ -204,8 +230,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Correct { request } => app.command(Mode::Correct, &request.join(" ")),
         Cmd::Free(words) => app.command(Mode::Free, &words.join(" ")),
         Cmd::Organize => {
-            let provider = app.provider()?;
-            if !app.organize(provider.as_ref(), true)? {
+            if !app.organize(true)? {
                 println!("Nothing to organize");
             }
             Ok(())
@@ -215,6 +240,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", capitalize(&app.store.undo(*op_id, *cascade)?));
             Ok(())
         }
+        Cmd::Cache { action } => app.cache_cmd(action.as_ref().unwrap_or(&CacheCmd::List)),
         Cmd::Prompt {
             action: PromptCmd::Show,
         } => {
@@ -293,6 +319,7 @@ fn init(
             db: format!("{name}.sqlite"),
             login,
             llm,
+            cache: Default::default(),
         },
     )?;
     let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
@@ -312,6 +339,8 @@ struct App<'c> {
     ws: Workspace,
     store: Store,
     cli: &'c Cli,
+    /// Connected on first use, so commands the cache answers need no model or key.
+    provider: std::cell::OnceCell<Box<dyn llm::Provider>>,
 }
 
 impl App<'_> {
@@ -319,18 +348,39 @@ impl App<'_> {
         logins::resolve(Some(&self.ws.config), &Logins::load()?)
     }
 
-    fn provider(&self) -> Result<Box<dyn llm::Provider>> {
-        llm::from_config(&self.active()?.llm)
+    fn provider(&self) -> Result<&dyn llm::Provider> {
+        if let Some(p) = self.provider.get() {
+            return Ok(p.as_ref());
+        }
+        let p = llm::from_config(&self.active()?.llm)?;
+        Ok(self.provider.get_or_init(|| p).as_ref())
     }
 
-    fn agent<'p>(&self, provider: &'p dyn llm::Provider) -> Result<Agent<'p>> {
-        let system = agent::system_prompt(&self.store, &self.ws.system_override())?;
+    fn agent(&self) -> Result<Agent<'_>> {
         Ok(Agent::new(
-            provider,
-            system,
+            self.provider()?,
+            self.system()?,
             self.active()?.llm.max_turns,
             self.cli.verbose,
         ))
+    }
+
+    fn system(&self) -> Result<String> {
+        agent::system_prompt(&self.store, &self.ws.system_override())
+    }
+
+    /// Cache entries are tied to the instructions the model had when it made them.
+    fn prompt_hash(&self) -> Result<String> {
+        Ok(cache::fingerprint(&self.system()?))
+    }
+
+    fn cache(&self) -> &cache::CacheConfig {
+        &self.ws.config.cache
+    }
+
+    /// Whether to look in the cache (new answers are remembered either way).
+    fn use_cache(&self) -> bool {
+        self.cache().enabled && !self.cli.no_cache
     }
 
     fn insert(&self, input: &[String]) -> Result<()> {
@@ -392,7 +442,6 @@ impl App<'_> {
             return Ok(());
         }
 
-        let provider = self.provider()?;
         let batches: Vec<&[i64]> = ids.chunks(batch.max(1)).collect();
         let mut errors = Vec::new();
         for (i, chunk) in batches.iter().enumerate() {
@@ -402,7 +451,7 @@ impl App<'_> {
                 String::new()
             };
             eprintln!("tud: organizing {} file(s){what}...", chunk.len());
-            match self.organize_run(provider.as_ref(), Some(chunk.to_vec())) {
+            match self.organize_run(Some(chunk.to_vec())) {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => {
                     eprintln!("tud: {e:#}");
@@ -440,13 +489,13 @@ impl App<'_> {
     }
 
     /// Runs an organize pass if blobs are pending. Returns whether there was anything to do.
-    fn organize(&self, provider: &dyn llm::Provider, report: bool) -> Result<bool> {
+    fn organize(&self, report: bool) -> Result<bool> {
         let pending = self.store.pending_blobs()?;
         if pending.is_empty() {
             return Ok(false);
         }
         eprintln!("tud: organizing {} pending insert(s)...", pending.len());
-        let msg = self.organize_run(provider, None)?;
+        let msg = self.organize_run(None)?;
         if report || self.cli.verbose {
             println!("{msg}");
         }
@@ -457,11 +506,29 @@ impl App<'_> {
         Ok(true)
     }
 
-    /// One organize operation over the pending blobs, or just `only` of them.
-    fn organize_run(&self, provider: &dyn llm::Provider, only: Option<Vec<i64>>) -> Result<String> {
-        let mut agent = self.agent(provider)?;
-        if let Some(ids) = only {
-            agent = agent.only(ids);
+    /// Organizes the pending blobs, or just `only` of them: first those whose header matches a
+    /// layout loaded before (no model needed), then the rest with the model.
+    fn organize_run(&self, only: Option<Vec<i64>>) -> Result<String> {
+        let prompt_hash = self.prompt_hash()?;
+        let reused = if self.use_cache() {
+            cache::replay_layouts(&self.store, self.cache(), only.as_deref(), &prompt_hash)?
+        } else {
+            Vec::new()
+        };
+        let reused_msg = format!("Loaded {} file(s) with remembered layouts", reused.len());
+        let rest: Vec<i64> = self
+            .store
+            .pending_blobs()?
+            .iter()
+            .map(|b| b.id)
+            .filter(|id| only.as_ref().is_none_or(|ids| ids.contains(id)))
+            .collect();
+        if rest.is_empty() {
+            return Ok(reused_msg);
+        }
+        let mut agent = self.agent()?;
+        if only.is_some() {
+            agent = agent.only(rest.clone());
         }
         let op = self.store.begin_op("organize", "", true)?;
         match agent.run(&op, Mode::Organize, "", false) {
@@ -471,9 +538,24 @@ impl App<'_> {
                     Outcome::Query { message, .. } => message.unwrap_or_else(|| "organized".into()),
                 };
                 self.explain(&op.statements(), None);
+                let op_id = op.id;
                 op.commit(&msg)?;
                 self.usage(&agent);
-                Ok(msg)
+                if self.cache().enabled {
+                    cache::remember_layouts(
+                        &self.store,
+                        self.cache(),
+                        &agent.trace(),
+                        &rest,
+                        &prompt_hash,
+                        op_id,
+                    )?;
+                }
+                Ok(if reused.is_empty() {
+                    msg
+                } else {
+                    format!("{reused_msg}. {msg}")
+                })
             }
             Err(e) => {
                 op.rollback(&format!("{e:#}"))?;
@@ -502,34 +584,166 @@ impl App<'_> {
             return self.show(&result, output.as_deref(), None);
         }
 
-        let provider = self.provider()?;
         if !self.cli.no_organize {
-            self.organize(provider.as_ref(), false)?;
+            self.organize(false)?;
         }
-        let agent = self.agent(provider.as_ref())?;
+        let answers = matches!(mode, Mode::Select | Mode::Free);
+        let prompt_hash = self.prompt_hash()?;
+        if answers
+            && self.use_cache()
+            && let Some((id, outcome)) =
+                cache::find_answer(&self.store, self.cache(), mode, &request, &prompt_hash)?
+            && self.answer_from_cache(mode, &request, id, outcome, output.as_deref())?
+        {
+            return Ok(());
+        }
+
+        let agent = self.agent()?;
         let op = self
             .store
             .begin_op(mode.verb(), &request, mode != Mode::Select)?;
-        let outcome = match agent.run(&op, mode, &request, is_sql) {
+        if mode == Mode::Correct {
+            // Whatever is being corrected shouldn't be served again.
+            for r in cache::forget_last_answer(&self.store, op.id)? {
+                eprintln!("tud: forgot the saved answer to {r:?}");
+            }
+        }
+        self.store.start_reads();
+        let run = agent.run(&op, mode, &request, is_sql);
+        let explored = self.store.take_reads();
+        let outcome = match run {
             Ok(o) => o,
             Err(e) => {
                 op.rollback(&format!("{e:#}"))?;
                 return Err(e);
             }
         };
-        match outcome {
+        // Only answers that changed nothing can be given again without the model.
+        let reusable = answers && !op.changed() && self.cache().enabled;
+        let op_id = op.id;
+        match &outcome {
             Outcome::Reply(msg) => {
                 self.explain(&op.statements(), None);
-                op.commit(&msg)?;
+                op.commit(msg)?;
                 self.usage(&agent);
                 println!("{msg}");
             }
             Outcome::Query { sql, message } => {
-                let result = self.store.query(&sql, None)?;
-                self.explain(&op.statements(), Some(&sql));
+                let result = self.store.query(sql, None)?;
+                self.explain(&op.statements(), Some(sql));
                 op.commit(&format!("returned {} rows: {sql}", result.rows.len()))?;
                 self.usage(&agent);
                 self.show(&result, output.as_deref(), message.as_deref())?;
+            }
+        }
+        if reusable {
+            cache::remember_answer(
+                &self.store,
+                self.cache(),
+                mode,
+                &request,
+                &prompt_hash,
+                &outcome,
+                &agent.trace(),
+                explored,
+                op_id,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Gives a remembered answer, recorded as an operation like any other. Returns false (and
+    /// forgets the entry) if it no longer runs.
+    fn answer_from_cache(
+        &self,
+        mode: Mode,
+        request: &str,
+        id: i64,
+        outcome: Outcome,
+        output: Option<&Path>,
+    ) -> Result<bool> {
+        let op = self.store.begin_op(mode.verb(), request, false)?;
+        let op_id = op.id;
+        match outcome {
+            Outcome::Reply(msg) => {
+                op.commit(&format!("(saved answer #{id}) {msg}"))?;
+                self.store.cache_used(id, op_id)?;
+                eprintln!("tud: answered from the cache (--no-cache asks the model)");
+                println!("{msg}");
+            }
+            Outcome::Query { sql, message } => {
+                let result = match self.store.query(&sql, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        op.rollback(&format!("saved answer #{id} failed: {e:#}"))?;
+                        self.store.cache_delete(&[id])?;
+                        eprintln!("tud: the saved answer no longer runs ({e:#}); asking the model");
+                        return Ok(false);
+                    }
+                };
+                self.explain(&[], Some(&sql));
+                op.commit(&format!(
+                    "returned {} rows (saved answer #{id}): {sql}",
+                    result.rows.len()
+                ))?;
+                self.store.cache_used(id, op_id)?;
+                eprintln!("tud: answered from the cache (--no-cache asks the model)");
+                self.show(&result, output, message.as_deref())?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn cache_cmd(&self, action: &CacheCmd) -> Result<()> {
+        let prompt_hash = self.prompt_hash()?;
+        let plural = |n: usize| if n == 1 { "entry" } else { "entries" };
+        match action {
+            CacheCmd::List => {
+                let entries = cache::entries(&self.store, self.cache(), &prompt_hash)?;
+                if entries.is_empty() {
+                    println!("(nothing cached yet)");
+                    return Ok(());
+                }
+                let mut t = comfy_table::Table::new();
+                t.load_style(comfy_table::presets::UTF8_FULL_CONDENSED)
+                    .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
+                    .set_header([
+                        "id",
+                        "kind",
+                        "request",
+                        "depends on",
+                        "uses",
+                        "last used",
+                        "state",
+                    ]);
+                for (r, why) in &entries {
+                    let depends = if r.data.is_some() {
+                        format!("{} (and their rows)", r.tables.join(", "))
+                    } else {
+                        r.tables.join(", ")
+                    };
+                    t.add_row([
+                        r.id.to_string(),
+                        format!("{} {}", r.mode, r.kind),
+                        truncate(&r.request, 50),
+                        truncate(&depends, 40),
+                        r.hits.to_string(),
+                        r.last_used_at.clone().unwrap_or_else(|| "never".into()),
+                        why.as_ref().map_or("ok".into(), |w| format!("stale: {w}")),
+                    ]);
+                }
+                println!("{t}");
+                if !self.cache().enabled {
+                    println!("The cache is off for this database ([cache] enabled = false).");
+                }
+            }
+            CacheCmd::Clear { ids, pattern } => {
+                let n = cache::clear(&self.store, ids, pattern.as_deref())?;
+                println!("Forgot {n} cache {}", plural(n));
+            }
+            CacheCmd::Prune => {
+                let n = cache::prune(&self.store, self.cache(), &prompt_hash)?;
+                println!("Forgot {n} stale cache {}", plural(n));
             }
         }
         Ok(())

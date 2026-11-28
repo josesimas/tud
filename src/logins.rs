@@ -531,6 +531,7 @@ mod tests {
             db: "x".into(),
             login: None,
             llm: Some(job.llm()),
+            cache: Default::default(),
         };
         assert!(!toml::to_string(&cfg).unwrap().contains("sk-secret"));
     }
@@ -605,6 +606,7 @@ mod tests {
             db: "x".into(),
             login: None,
             llm: None,
+            cache: Default::default(),
         };
         let a = resolve(Some(&cfg), &l).unwrap();
         assert_eq!(
