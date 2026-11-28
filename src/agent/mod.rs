@@ -71,6 +71,8 @@ pub struct Agent<'a> {
     max_turns: u32,
     verbose: bool,
     usage: Cell<Usage>,
+    /// Organize only these blobs, not every pending one.
+    only: Option<Vec<i64>>,
 }
 
 impl<'a> Agent<'a> {
@@ -81,7 +83,14 @@ impl<'a> Agent<'a> {
             max_turns,
             verbose,
             usage: Cell::new(Usage::default()),
+            only: None,
         }
+    }
+
+    /// Limits an organize pass to these blobs.
+    pub fn only(mut self, blobs: Vec<i64>) -> Self {
+        self.only = Some(blobs);
+        self
     }
 
     pub fn usage(&self) -> Usage {
@@ -91,8 +100,9 @@ impl<'a> Agent<'a> {
     pub fn run(&self, op: &Op, mode: Mode, request: &str, is_sql: bool) -> Result<Outcome> {
         let store = op.store();
         let defs = tools::definitions(mode);
+        let only = self.only.as_deref();
         let mut messages = vec![Message::user_text(first_message(
-            store, mode, request, is_sql,
+            store, mode, request, is_sql, only,
         )?)];
         for _ in 0..self.max_turns {
             let resp = self.provider.complete(&self.system, &messages, &defs)?;
@@ -142,7 +152,7 @@ impl<'a> Agent<'a> {
                 if self.verbose {
                     eprintln!("tud> {name} {}", abbreviate(&input.to_string(), 400));
                 }
-                let (content, is_error) = match tools::call(op, mode, &name, &input) {
+                let (content, is_error) = match tools::call(op, mode, &name, &input, only) {
                     Ok(tools::Step::Continue(s)) => (s, false),
                     Ok(tools::Step::Done(o)) => {
                         outcome.get_or_insert(o);
@@ -153,6 +163,11 @@ impl<'a> Agent<'a> {
                 if self.verbose {
                     let tag = if is_error { "error" } else { "ok" };
                     eprintln!("tud< {tag}: {}", abbreviate(&content, 400));
+                } else if mode == Mode::Organize
+                    && let Some(note) = step_note(&name, &input, &content, is_error)
+                {
+                    // Organizing can take a while; say what is happening.
+                    eprintln!("tud:   {note}");
                 }
                 results.push(Block::ToolResult {
                     id,
@@ -201,7 +216,41 @@ pub fn system_prompt(store: &Store, override_path: &Path) -> Result<String> {
     Ok(out)
 }
 
-fn first_message(store: &Store, mode: Mode, request: &str, is_sql: bool) -> Result<String> {
+/// A one-line account of an organize step, for the person waiting on it.
+fn step_note(
+    name: &str,
+    input: &serde_json::Value,
+    result: &str,
+    is_error: bool,
+) -> Option<String> {
+    if is_error {
+        // The model sees the error and usually fixes it; only the outcome matters here.
+        return None;
+    }
+    match name {
+        "sql_execute" => {
+            let sql = input["sql"].as_str()?.trim();
+            Some(abbreviate(sql.lines().next().unwrap_or(sql), 90))
+        }
+        "bulk_load" => Some(result.to_string()),
+        "mark_blob" => {
+            let id = input["id"].as_i64()?;
+            Some(match (input["status"].as_str()?, input["note"].as_str()) {
+                ("failed", Some(note)) => format!("blob #{id} failed: {note}"),
+                (status, _) => format!("blob #{id} {status}"),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn first_message(
+    store: &Store,
+    mode: Mode,
+    request: &str,
+    is_sql: bool,
+    only: Option<&[i64]>,
+) -> Result<String> {
     let mut m = format!("<command>{}</command>\n", mode.verb());
     if !request.is_empty() {
         let kind = if is_sql { " kind=\"sql\"" } else { "" };
@@ -214,7 +263,7 @@ fn first_message(store: &Store, mode: Mode, request: &str, is_sql: bool) -> Resu
     if mode == Mode::Organize {
         m.push_str(&format!(
             "\n<pending_blobs>\n{}</pending_blobs>\n",
-            tools::pending_text(store)?
+            tools::pending_text(store, only)?
         ));
     }
     m.push('\n');

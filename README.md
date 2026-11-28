@@ -55,6 +55,25 @@ Saved
 
 The examples above have a verb for every interaction but even that is optional. You can simple write what you want and TUD will strive to do the right thing. TUD also accepts SQL even if it is incorrect and it will tell you if it can't process it. The database is a Sqlite database that is created in place. It contains your data and metadata about the whole process.
 
+### Loading a folder
+
+Drop CSV, tab-delimited (`.tsv`, `.tab`, or `.txt` that turns out to be tab- or comma-delimited) or JSON files into a folder and load them all at once. Unlike `insert`, `load` organizes them straight away, a few files per model run (`--batch`, default 8):
+
+```console
+$ tud load dumps/
+tud: found 3 file(s)
+tud: reading dumps/orders.csv (32.0 MB)...
+tud: organizing 3 file(s)...
+tud:   CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no INTEGER, …
+tud: loading dumps/orders.csv into orders (32.0 MB)...
+tud:   loading dumps/orders.csv into orders: 651,000 rows (64%), 1s
+tud:   loaded 1000000 rows into orders
+...
+Organized 3 of 3 new file(s)
+```
+
+Large files report their progress as they load. Files already loaded with the same content are skipped, so you can keep dropping files into the folder and run `tud load` again. `-r` includes subfolders.
+
 ## How it works
 
 TUD is a command line interface that stores the data in a generic blob record of a sqlite database. Then a separate process looks at the contents of each blob and builds tables from its contents. When the user asks for data TUD looks in the schema for it and returns a set (which can be empty). The user can further interrogate the set or absence thereof.

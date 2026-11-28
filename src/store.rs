@@ -103,6 +103,13 @@ pub struct BlobInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct FailedBlob {
+    pub id: i64,
+    pub source: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct OpInfo {
     pub id: i64,
     pub ts: String,
@@ -224,6 +231,21 @@ impl Store {
         self.blobs_where("status = 'pending'")
     }
 
+    /// Blobs the agent gave up on, with its reason.
+    pub fn failed_blobs(&self) -> Result<Vec<FailedBlob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source, note FROM _tud_blobs WHERE status = 'failed' ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FailedBlob {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                note: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn blobs_where(&self, cond: &str) -> Result<Vec<BlobInfo>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, created_at, source, mime, length(content)
@@ -252,6 +274,34 @@ impl Store {
                     r.get(0)
                 })?;
         Ok((info, content))
+    }
+
+    /// The first `bytes` bytes of a blob, without reading the rest.
+    pub fn blob_head(&self, id: i64, bytes: usize) -> Result<(BlobInfo, Vec<u8>)> {
+        let info = self
+            .blobs_where(&format!("id = {id}"))?
+            .pop()
+            .ok_or_else(|| anyhow!("no blob #{id}"))?;
+        let head: Vec<u8> = self.conn.query_row(
+            "SELECT substr(content, 1, ?2) FROM _tud_blobs WHERE id = ?1",
+            params![id, bytes as i64],
+            |r| r.get(0),
+        )?;
+        Ok((info, head))
+    }
+
+    /// A blob already stored from `source` with exactly this content: its id and status.
+    pub fn find_blob(&self, source: &str, content: &[u8]) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, status FROM _tud_blobs
+                 WHERE source = ?1 AND length(content) = ?2 AND content = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![source, content.len() as i64, content],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     pub fn set_blob_status(&self, id: i64, status: &str, note: Option<&str>) -> Result<()> {
@@ -542,11 +592,24 @@ impl<'s> Op<'s> {
     }
 
     /// Inserts many rows into a user table with one prepared statement.
+    #[cfg(test)]
     pub fn bulk_insert(
         &self,
         table: &str,
         columns: &[String],
         rows: &[Vec<Value>],
+    ) -> Result<usize> {
+        self.bulk_insert_rows(table, columns, rows.iter().cloned().map(Ok), |_| {})
+    }
+
+    /// Inserts rows as they come, calling `progress` with the count so far every 1000 rows.
+    /// All or nothing: a bad row undoes the rows before it.
+    pub fn bulk_insert_rows(
+        &self,
+        table: &str,
+        columns: &[String],
+        rows: impl Iterator<Item = Result<Vec<Value>>>,
+        mut progress: impl FnMut(u64),
     ) -> Result<usize> {
         if !self.is_mutating() {
             bail!("this command is read-only; data cannot be changed here");
@@ -568,22 +631,29 @@ impl<'s> Op<'s> {
         conn.execute_batch("SAVEPOINT tud_bulk")?;
         let result = self.store.guarded(|| {
             let mut stmt = conn.prepare(&sql)?;
+            let mut n = 0u64;
             for row in rows {
-                stmt.execute(rusqlite::params_from_iter(row.iter()))?;
+                stmt.execute(rusqlite::params_from_iter(row?.iter()))?;
+                n += 1;
+                if n.is_multiple_of(1000) {
+                    progress(n);
+                }
             }
-            Ok(())
+            Ok(n as usize)
         });
-        if let Err(e) = result {
-            conn.execute_batch("ROLLBACK TO tud_bulk; RELEASE tud_bulk")?;
-            return Err(e);
-        }
+        let n = match result {
+            Ok(n) => n,
+            Err(e) => {
+                conn.execute_batch("ROLLBACK TO tud_bulk; RELEASE tud_bulk")?;
+                return Err(e);
+            }
+        };
         conn.execute_batch("RELEASE tud_bulk")?;
-        self.rows_changed
-            .set(self.rows_changed.get() + rows.len() as i64);
+        self.rows_changed.set(self.rows_changed.get() + n as i64);
         self.statements
             .borrow_mut()
-            .push(format!("{sql} -- x{} rows (bulk load)", rows.len()));
-        Ok(rows.len())
+            .push(format!("{sql} -- x{n} rows (bulk load)"));
+        Ok(n)
     }
 
     /// Reverts an earlier operation inside this one (so the undo is itself undoable).

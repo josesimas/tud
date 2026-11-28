@@ -6,6 +6,7 @@ mod cli;
 mod config;
 mod llm;
 mod logins;
+mod progress;
 mod render;
 mod store;
 mod tui;
@@ -73,6 +74,20 @@ enum Cmd {
     Insert {
         #[arg(required = true)]
         input: Vec<String>,
+    },
+    /// Load every CSV, TSV or JSON file in a folder (or the files given) and organize them now.
+    ///
+    /// Files already loaded with the same content are skipped, so a folder can be loaded again
+    /// after more files are dropped into it.
+    Load {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Also load files in subfolders.
+        #[arg(short, long)]
+        recursive: bool,
+        /// How many files the model organizes at a time.
+        #[arg(long, default_value_t = 8)]
+        batch: usize,
     },
     /// Ask for data. End with `, file.csv` (or use -o) to save the result.
     Select {
@@ -179,6 +194,11 @@ fn run(cli: Cli) -> Result<()> {
     match cmd {
         Cmd::Init { .. } | Cmd::Cli { .. } | Cmd::Tui => unreachable!(),
         Cmd::Insert { input } => app.insert(input),
+        Cmd::Load {
+            paths,
+            recursive,
+            batch,
+        } => app.load(paths, *recursive, *batch),
         Cmd::Select { request } => app.command(Mode::Select, &request.join(" ")),
         Cmd::Delete { request } => app.command(Mode::Delete, &request.join(" ")),
         Cmd::Correct { request } => app.command(Mode::Correct, &request.join(" ")),
@@ -314,6 +334,9 @@ impl App<'_> {
     }
 
     fn insert(&self, input: &[String]) -> Result<()> {
+        if let Some(dir) = input.iter().find(|a| Path::new(a).is_dir()) {
+            bail!("{dir} is a folder; `tud load {dir}` loads and organizes every file in it");
+        }
         let files: Vec<&String> = input.iter().filter(|a| Path::new(a).is_file()).collect();
         if !files.is_empty() && files.len() == input.len() {
             for f in files {
@@ -330,6 +353,92 @@ impl App<'_> {
         Ok(())
     }
 
+    /// Stores the files under `paths`, then organizes them `batch` at a time.
+    fn load(&self, paths: &[PathBuf], recursive: bool, batch: usize) -> Result<()> {
+        let files = collect_files(paths, recursive)?;
+        if files.is_empty() {
+            bail!("no CSV, TSV or JSON files found");
+        }
+        eprintln!("tud: found {} file(s)", files.len());
+        let mut ids = Vec::new();
+        let mut known = 0;
+        for f in &files {
+            let source = f.display().to_string();
+            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if size >= progress::LARGE {
+                eprintln!("tud: reading {source} ({})...", progress::size(size));
+            }
+            let content = std::fs::read(f).with_context(|| format!("reading {source}"))?;
+            let mime = mime_for(f, &content);
+            if !LOADABLE.contains(&mime) {
+                eprintln!("tud: skipping {source}: it isn't CSV, TSV or JSON");
+                continue;
+            }
+            match self.store.find_blob(&source, &content)? {
+                Some((_, status)) if status == "organized" => known += 1,
+                // Stored before but not organized (or it failed): try it again.
+                Some((id, _)) => {
+                    self.store.set_blob_status(id, "pending", None)?;
+                    ids.push(id);
+                }
+                None => ids.push(self.store.insert_blob(&source, &source, mime, &content)?),
+            }
+        }
+        if known > 0 {
+            eprintln!("tud: {known} file(s) were already loaded; skipping them");
+        }
+        if ids.is_empty() {
+            println!("Nothing new to load");
+            return Ok(());
+        }
+
+        let provider = self.provider()?;
+        let batches: Vec<&[i64]> = ids.chunks(batch.max(1)).collect();
+        let mut errors = Vec::new();
+        for (i, chunk) in batches.iter().enumerate() {
+            let what = if batches.len() > 1 {
+                format!(" (batch {} of {})", i + 1, batches.len())
+            } else {
+                String::new()
+            };
+            eprintln!("tud: organizing {} file(s){what}...", chunk.len());
+            match self.organize_run(provider.as_ref(), Some(chunk.to_vec())) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("tud: {e:#}");
+                    errors.push(e);
+                }
+            }
+        }
+
+        let pending: Vec<i64> = self.store.pending_blobs()?.iter().map(|b| b.id).collect();
+        let left = ids.iter().filter(|id| pending.contains(id)).count();
+        let failed = self
+            .store
+            .failed_blobs()?
+            .into_iter()
+            .filter(|b| ids.contains(&b.id))
+            .collect::<Vec<_>>();
+        for b in &failed {
+            eprintln!(
+                "tud: {} couldn't be organized: {}",
+                b.source,
+                b.note.as_deref().unwrap_or("no reason given")
+            );
+        }
+        let done = ids.len() - left - failed.len();
+        println!("Organized {done} of {} new file(s)", ids.len());
+        if left > 0 {
+            eprintln!(
+                "tud: {left} file(s) are still pending; `tud organize` tries again, `tud -v organize` shows each step"
+            );
+        }
+        if !errors.is_empty() || left > 0 || !failed.is_empty() {
+            bail!("some files weren't organized");
+        }
+        Ok(())
+    }
+
     /// Runs an organize pass if blobs are pending. Returns whether there was anything to do.
     fn organize(&self, provider: &dyn llm::Provider, report: bool) -> Result<bool> {
         let pending = self.store.pending_blobs()?;
@@ -337,7 +446,23 @@ impl App<'_> {
             return Ok(false);
         }
         eprintln!("tud: organizing {} pending insert(s)...", pending.len());
-        let agent = self.agent(provider)?;
+        let msg = self.organize_run(provider, None)?;
+        if report || self.cli.verbose {
+            println!("{msg}");
+        }
+        let left = self.store.pending_blobs()?.len();
+        if left > 0 {
+            eprintln!("tud: {left} insert(s) are still pending");
+        }
+        Ok(true)
+    }
+
+    /// One organize operation over the pending blobs, or just `only` of them.
+    fn organize_run(&self, provider: &dyn llm::Provider, only: Option<Vec<i64>>) -> Result<String> {
+        let mut agent = self.agent(provider)?;
+        if let Some(ids) = only {
+            agent = agent.only(ids);
+        }
         let op = self.store.begin_op("organize", "", true)?;
         match agent.run(&op, Mode::Organize, "", false) {
             Ok(outcome) => {
@@ -348,14 +473,7 @@ impl App<'_> {
                 self.explain(&op.statements(), None);
                 op.commit(&msg)?;
                 self.usage(&agent);
-                if report || self.cli.verbose {
-                    println!("{msg}");
-                }
-                let left = self.store.pending_blobs()?.len();
-                if left > 0 {
-                    eprintln!("tud: {left} insert(s) are still pending");
-                }
-                Ok(true)
+                Ok(msg)
             }
             Err(e) => {
                 op.rollback(&format!("{e:#}"))?;
@@ -519,6 +637,17 @@ fn looks_like_sql(text: &str) -> bool {
     KEYWORDS.contains(&first.as_str()) && words.next().is_some()
 }
 
+/// The types `tud load` organizes; bulk_load reads all of them.
+const LOADABLE: &[&str] = &[
+    "text/csv",
+    "text/tab-separated-values",
+    "application/json",
+    "application/x-ndjson",
+];
+
+/// Extensions `tud load` picks up from a folder (`.txt` only if it turns out delimited).
+const LOAD_EXTS: &[&str] = &["csv", "tsv", "tab", "txt", "json", "jsonl", "ndjson"];
+
 fn mime_for(path: &Path, content: &[u8]) -> &'static str {
     let ext = path
         .extension()
@@ -530,9 +659,74 @@ fn mime_for(path: &Path, content: &[u8]) -> &'static str {
         Some("json") => "application/json",
         Some("jsonl") | Some("ndjson") => "application/x-ndjson",
         Some("md") => "text/markdown",
+        Some("txt") if sniff_delimiter(content) == Some(b'\t') => "text/tab-separated-values",
+        Some("txt") if sniff_delimiter(content) == Some(b',') => "text/csv",
         _ if std::str::from_utf8(content).is_ok() => "text/plain",
         _ => "application/octet-stream",
     }
+}
+
+/// Tab or comma, if the first lines all split into the same number (>1) of fields by it.
+fn sniff_delimiter(content: &[u8]) -> Option<u8> {
+    let head = &content[..content.len().min(64 << 10)];
+    let lines: Vec<&[u8]> = head
+        .split(|&c| c == b'\n')
+        .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+        .take(10)
+        .collect();
+    // The last line of the head may be cut short.
+    let lines = if lines.len() > 2 {
+        &lines[..lines.len() - 1]
+    } else {
+        &lines[..]
+    };
+    b"\t,".iter().copied().find(|&d| {
+        let count = |l: &[u8]| l.iter().filter(|&&c| c == d).count();
+        let first = lines.first().map_or(0, |l| count(l));
+        first > 0 && lines.iter().all(|l| count(l) == first)
+    })
+}
+
+/// The files to load: those given, plus the loadable ones in the folders given, in name order.
+fn collect_files(paths: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
+    fn walk(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                // Skip hidden files and folders, like .tud itself.
+                !p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+            })
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                if recursive {
+                    walk(&p, recursive, out)?;
+                }
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| LOAD_EXTS.contains(&e.to_lowercase().as_str()))
+            {
+                out.push(p);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            walk(p, recursive, &mut out)?;
+        } else if p.is_file() {
+            out.push(p.clone());
+        } else {
+            bail!("no file or folder named {}", p.display());
+        }
+    }
+    Ok(out)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -567,6 +761,61 @@ mod tests {
         );
         assert_eq!(split_output("Smith, Bob and Mary").1, None);
         assert_eq!(split_output("all employees").0, "all employees");
+    }
+
+    #[test]
+    fn delimited_txt_files_are_recognised() {
+        let p = Path::new("x.txt");
+        assert_eq!(
+            mime_for(p, b"a\tb\n1\t2\n3\t4\n"),
+            "text/tab-separated-values"
+        );
+        assert_eq!(mime_for(p, b"a,b\n1,2\n"), "text/csv");
+        assert_eq!(
+            mime_for(p, b"Dear Bob, hello.\nSee you soon\n"),
+            "text/plain"
+        );
+        assert_eq!(
+            mime_for(Path::new("x.tab"), b"a\tb\n"),
+            "text/tab-separated-values"
+        );
+    }
+
+    #[test]
+    fn folders_are_walked_in_order_skipping_hidden_and_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for f in [
+            "b.csv",
+            "a.tsv",
+            "notes.pdf",
+            ".hidden.csv",
+            "sub/c.csv",
+            ".tud/x.csv",
+        ] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x\n").unwrap();
+        }
+        let names = |files: Vec<PathBuf>| -> Vec<String> {
+            files
+                .iter()
+                .map(|f| {
+                    f.strip_prefix(d)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect()
+        };
+        assert_eq!(
+            names(collect_files(&[d.to_path_buf()], false).unwrap()),
+            ["a.tsv", "b.csv"]
+        );
+        assert_eq!(
+            names(collect_files(&[d.to_path_buf()], true).unwrap()),
+            ["a.tsv", "b.csv", "sub/c.csv"]
+        );
+        assert!(collect_files(&[d.join("missing")], false).is_err());
     }
 
     #[test]

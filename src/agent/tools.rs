@@ -6,11 +6,14 @@ use serde_json::{Value as Json, json};
 
 use super::{Mode, Outcome};
 use crate::llm::ToolDef;
+use crate::progress::Progress;
 use crate::store::{Op, Store, value_to_json};
 
 const QUERY_ROWS: usize = 50;
 const READ_CHUNK: usize = 20_000;
 const PREVIEW_CHARS: usize = 1_500;
+/// How much of a blob is read to preview it.
+const HEAD_BYTES: usize = 16 << 10;
 
 pub enum Step {
     Continue(String),
@@ -142,7 +145,8 @@ fn all() -> Vec<ToolDef> {
     ]
 }
 
-pub fn call(op: &Op, mode: Mode, name: &str, input: &Json) -> Result<Step> {
+/// Runs tool `name`. `only` limits an organize pass to those blobs.
+pub fn call(op: &Op, mode: Mode, name: &str, input: &Json, only: Option<&[i64]>) -> Result<Step> {
     if !definitions(mode).iter().any(|t| t.name == name) {
         bail!("tool {name} is not available for this command");
     }
@@ -167,7 +171,7 @@ pub fn call(op: &Op, mode: Mode, name: &str, input: &Json) -> Result<Step> {
                 if r.ddl { ", schema changed" } else { "" }
             )
         }
-        "list_pending_blobs" => pending_text(store)?,
+        "list_pending_blobs" => pending_text(store, only)?,
         "read_blob" => {
             let (_, content) = store.blob(int_arg(input, "id")?)?;
             let text = String::from_utf8_lossy(&content);
@@ -317,35 +321,65 @@ pub fn schema_text(store: &Store) -> Result<String> {
     Ok(out)
 }
 
-pub fn pending_text(store: &Store) -> Result<String> {
-    let blobs = store.pending_blobs()?;
+/// The pending blobs (or those of them in `only`), each with a preview of its start.
+pub fn pending_text(store: &Store, only: Option<&[i64]>) -> Result<String> {
+    let blobs: Vec<_> = store
+        .pending_blobs()?
+        .into_iter()
+        .filter(|b| only.is_none_or(|ids| ids.contains(&b.id)))
+        .collect();
     if blobs.is_empty() {
         return Ok("(none)\n".into());
     }
     let mut out = String::new();
     for b in blobs {
-        let (_, content) = store.blob(b.id)?;
+        let (_, head) = store.blob_head(b.id, HEAD_BYTES)?;
         out.push_str(&format!(
-            "#{} source={:?} type={} size={} bytes added={}\n",
-            b.id, b.source, b.mime, b.size, b.created_at
+            "#{} source={:?} type={} size={} bytes{} added={}\n",
+            b.id,
+            b.source,
+            b.mime,
+            b.size,
+            approx_rows(&b.mime, &head, b.size),
+            b.created_at
         ));
-        match std::str::from_utf8(&content) {
-            Ok(text) => {
-                let preview: String = text.chars().take(PREVIEW_CHARS).collect();
-                out.push_str(&preview);
-                if text.chars().count() > PREVIEW_CHARS {
-                    out.push_str("\n[... more, use read_blob]");
-                }
+        // NUL bytes mean binary. Other bad bytes are usually a Latin-1 export (or a character
+        // cut at the end of the head), which bulk_load reads fine.
+        if head.contains(&0) {
+            out.push_str("(binary content; it can't be organized, mark it failed)");
+        } else {
+            let text = String::from_utf8_lossy(&head);
+            let preview: String = text.chars().take(PREVIEW_CHARS).collect();
+            out.push_str(&preview);
+            if preview.len() < b.size {
+                out.push_str("\n[... more; bulk_load reads all of it]");
             }
-            Err(_) => out.push_str("(binary content; it can't be organized, mark it failed)"),
         }
         out.push_str("\n\n");
     }
     Ok(out)
 }
 
+/// For a big delimited file, a rough row count from the line lengths in its head.
+fn approx_rows(mime: &str, head: &[u8], size: usize) -> String {
+    if !matches!(mime, "text/csv" | "text/tab-separated-values") || head.len() >= size {
+        return String::new();
+    }
+    let lines = head.iter().filter(|&&c| c == b'\n').count();
+    if lines < 2 {
+        return String::new();
+    }
+    format!(" (about {} rows)", size / (head.len() / lines))
+}
+
 /// One record of a structured blob: field name -> value.
 type Record = Vec<(String, Value)>;
+
+/// Where a loaded column's values come from.
+enum Src {
+    Field(String),
+    Const(Value),
+}
 
 fn bulk_load(op: &Op, input: &Json) -> Result<String> {
     let blob_id = int_arg(input, "blob_id")?;
@@ -356,82 +390,144 @@ fn bulk_load(op: &Op, input: &Json) -> Result<String> {
     if mapping.is_empty() {
         bail!("`columns` is empty");
     }
-    let (info, content) = op.store().blob(blob_id)?;
-    let records = parse_records(&info.mime, &info.source, &content)?;
     let columns: Vec<String> = mapping
         .iter()
         .map(|m| str_arg(m, "column").map(String::from))
         .collect::<Result<_>>()?;
-    let fields: Vec<String> = records
-        .first()
-        .map(|r| r.iter().map(|(k, _)| k.clone()).collect())
-        .unwrap_or_default();
-    for m in mapping {
-        if let Some(src) = m["source"].as_str()
-            && !records.is_empty()
-            && !fields.iter().any(|f| f == src)
-        {
-            bail!("blob #{blob_id} has no field {src:?}; fields are {fields:?}");
-        }
-    }
-    let rows: Vec<Vec<Value>> = records
+    let srcs: Vec<Src> = mapping
         .iter()
-        .map(|rec| {
-            mapping
-                .iter()
-                .map(|m| match m["source"].as_str() {
-                    Some(src) => rec
-                        .iter()
-                        .find(|(k, _)| k == src)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or(Value::Null),
-                    None => json_to_value(&m["value"]),
-                })
-                .collect()
+        .map(|m| match m["source"].as_str() {
+            Some(f) => Src::Field(f.to_string()),
+            None => Src::Const(json_to_value(&m["value"])),
         })
         .collect();
-    let n = op.bulk_insert(table, &columns, &rows)?;
+    let (info, content) = op.store().blob(blob_id)?;
+    let mut progress = Progress::new(
+        format!("loading {} into {table}", info.source),
+        content.len() as u64,
+    );
+    let n = match delimiter(&info.mime, &info.source) {
+        // Delimited files stream straight into the table, however big they are.
+        Some(d) => {
+            let mut rdr = csv_reader(d, &content);
+            let headers = csv_headers(&mut rdr)?;
+            let idx: Vec<Option<usize>> = srcs
+                .iter()
+                .map(|s| match s {
+                    Src::Field(f) => match headers.iter().position(|h| h == f) {
+                        Some(i) => Ok(Some(i)),
+                        None => bail!("blob #{blob_id} has no field {f:?}; fields are {headers:?}"),
+                    },
+                    Src::Const(_) => Ok(None),
+                })
+                .collect::<Result<_>>()?;
+            let at = std::cell::Cell::new(0u64);
+            let rows = rdr.into_byte_records().map(|rec| {
+                let rec = rec.context("reading CSV")?;
+                if let Some(p) = rec.position() {
+                    at.set(p.byte());
+                }
+                Ok(idx
+                    .iter()
+                    .zip(&srcs)
+                    .map(|(i, s)| match (i, s) {
+                        (Some(i), _) => field_value(rec.get(*i)),
+                        (None, Src::Const(v)) => v.clone(),
+                        (None, Src::Field(_)) => unreachable!(),
+                    })
+                    .collect())
+            });
+            op.bulk_insert_rows(table, &columns, rows, |n| progress.tick(n, at.get()))?
+        }
+        None => {
+            let records = parse_records(&info.mime, &info.source, &content)?;
+            let fields: Vec<&String> = records
+                .first()
+                .map(|r| r.iter().map(|(k, _)| k).collect())
+                .unwrap_or_default();
+            for s in &srcs {
+                if let Src::Field(f) = s
+                    && !records.is_empty()
+                    && !fields.contains(&f)
+                {
+                    bail!("blob #{blob_id} has no field {f:?}; fields are {fields:?}");
+                }
+            }
+            let rows = records.iter().map(|rec| {
+                Ok(srcs
+                    .iter()
+                    .map(|s| match s {
+                        Src::Field(f) => rec
+                            .iter()
+                            .find(|(k, _)| k == f)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or(Value::Null),
+                        Src::Const(v) => v.clone(),
+                    })
+                    .collect())
+            });
+            op.bulk_insert_rows(table, &columns, rows, |n| progress.tick(n, 0))?
+        }
+    };
+    progress.done();
     Ok(format!("loaded {n} rows into {table}"))
 }
 
-fn parse_records(mime: &str, source: &str, content: &[u8]) -> Result<Vec<Record>> {
+fn delimiter(mime: &str, source: &str) -> Option<u8> {
     let lower = source.to_lowercase();
-    let delimiter = if mime == "text/tab-separated-values" || lower.ends_with(".tsv") {
+    if mime == "text/tab-separated-values" || lower.ends_with(".tsv") {
         Some(b'\t')
     } else if mime == "text/csv" || lower.ends_with(".csv") {
         Some(b',')
     } else {
         None
-    };
-    if let Some(delimiter) = delimiter {
-        let mut rdr = csv::ReaderBuilder::new()
-            .delimiter(delimiter)
-            .flexible(true)
-            .from_reader(content);
-        let headers: Vec<String> = rdr
-            .headers()?
-            .iter()
-            .map(|h| h.trim().to_string())
-            .collect();
+    }
+}
+
+fn csv_reader(delimiter: u8, content: &[u8]) -> csv::Reader<&[u8]> {
+    csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .from_reader(content)
+}
+
+fn csv_headers(rdr: &mut csv::Reader<&[u8]>) -> Result<Vec<String>> {
+    Ok(rdr
+        .byte_headers()?
+        .iter()
+        .map(|h| {
+            String::from_utf8_lossy(h)
+                .trim_start_matches('\u{feff}')
+                .trim()
+                .to_string()
+        })
+        .collect())
+}
+
+/// A CSV field as a value. Text is fine: SQLite column affinity converts numeric strings.
+/// Bytes that aren't UTF-8 (old exports are often Latin-1) are replaced rather than refused.
+fn field_value(field: Option<&[u8]>) -> Value {
+    let v = String::from_utf8_lossy(field.unwrap_or_default());
+    let v = v.trim();
+    if v.is_empty() {
+        Value::Null
+    } else {
+        Value::Text(v.to_string())
+    }
+}
+
+fn parse_records(mime: &str, source: &str, content: &[u8]) -> Result<Vec<Record>> {
+    if let Some(d) = delimiter(mime, source) {
+        let mut rdr = csv_reader(d, content);
+        let headers = csv_headers(&mut rdr)?;
         let mut out = Vec::new();
-        for rec in rdr.records() {
+        for rec in rdr.byte_records() {
             let rec = rec.context("reading CSV")?;
             out.push(
                 headers
                     .iter()
                     .enumerate()
-                    .map(|(i, h)| {
-                        // Text is fine: SQLite column affinity converts numeric strings.
-                        let v = rec.get(i).map(str::trim).unwrap_or("");
-                        (
-                            h.clone(),
-                            if v.is_empty() {
-                                Value::Null
-                            } else {
-                                Value::Text(v.to_string())
-                            },
-                        )
-                    })
+                    .map(|(i, h)| (h.clone(), field_value(rec.get(i))))
                     .collect(),
             );
         }
@@ -499,5 +595,65 @@ mod tests {
         .unwrap();
         assert_eq!(jl[1][0].1, Value::Real(2.5));
         assert!(parse_records("text/plain", "x.txt", b"hello there").is_err());
+    }
+
+    #[test]
+    fn bulk_load_streams_a_big_tsv_with_odd_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("t.sqlite"), dir.path().join("snap")).unwrap();
+        // A BOM, then 50k rows; one name in Latin-1 (0xE9 is é there).
+        let mut tsv = b"\xef\xbb\xbfcity\tpeople\n".to_vec();
+        tsv.extend_from_slice(b"Jos\xe9\t1\n");
+        for i in 1..50_000 {
+            tsv.extend_from_slice(format!("town{i}\t{i}\n").as_bytes());
+        }
+        let small = s
+            .insert_blob("a.csv", "a.csv", "text/csv", b"x\n1\n")
+            .unwrap();
+        let big = s
+            .insert_blob("big.tsv", "big.tsv", "text/tab-separated-values", &tsv)
+            .unwrap();
+
+        // Previews read only the head, can be limited to some blobs, and estimate rows.
+        let text = pending_text(&s, Some(&[big])).unwrap();
+        assert!(
+            !text.contains("a.csv") && text.contains("big.tsv"),
+            "{text}"
+        );
+        assert!(
+            text.contains("about ") && text.contains("[... more"),
+            "{text}"
+        );
+
+        let op = s.begin_op("organize", "", true).unwrap();
+        op.execute(
+            "CREATE TABLE towns (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, people INTEGER, src TEXT)",
+        )
+        .unwrap();
+        let input = json!({"blob_id": big, "table": "towns", "columns": [
+            {"column": "name", "source": "city"},
+            {"column": "people", "source": "people"},
+            {"column": "src", "value": "census"}]});
+        assert_eq!(
+            bulk_load(&op, &input).unwrap(),
+            "loaded 50000 rows into towns"
+        );
+        let bad = json!({"blob_id": big, "table": "towns", "columns": [{"column": "name", "source": "nope"}]});
+        assert!(
+            bulk_load(&op, &bad)
+                .unwrap_err()
+                .to_string()
+                .contains("city")
+        );
+        op.commit("ok").unwrap();
+
+        let r = s
+            .query("SELECT name, people, src, (SELECT sum(people) FROM towns) FROM towns ORDER BY id LIMIT 1", None)
+            .unwrap();
+        assert_eq!(r.rows[0][0], Value::Text("Jos\u{fffd}".into()));
+        assert_eq!(r.rows[0][1], Value::Integer(1), "affinity made it a number");
+        assert_eq!(r.rows[0][2], Value::Text("census".into()));
+        assert_eq!(r.rows[0][3], Value::Integer((1..50_000).sum::<i64>() + 1));
+        let _ = small;
     }
 }
