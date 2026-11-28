@@ -51,3 +51,10 @@ Add data from a file:
 $ tud insert employees.csv
 Inserted
 ```
+
+Select data to a file:
+
+```console
+$ tud select 'all employees with surname Smith', smiths.csv
+Saved
+```
