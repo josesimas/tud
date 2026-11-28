@@ -1,0 +1,541 @@
+//! TUD - the universal database. A command line that stores whatever you give it and lets an
+//! LLM agent decide how to organize it in SQLite.
+
+mod agent;
+mod config;
+mod llm;
+mod render;
+mod store;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+use agent::{Agent, Mode, Outcome};
+use config::{Config, LlmConfig, ProviderKind, Workspace};
+use render::Format;
+use store::Store;
+
+#[derive(Parser)]
+#[command(
+    name = "tud",
+    version,
+    about = "The universal database: give it data, ask for data."
+)]
+#[command(
+    after_help = "Any other text is treated as a free-form request, e.g. tud 'who are my top customers?'"
+)]
+struct Cli {
+    /// Show every tool call the agent makes.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+    /// Show the SQL that ran.
+    #[arg(long, global = true)]
+    explain: bool,
+    /// Don't organize pending inserts before running the command.
+    #[arg(long, global = true)]
+    no_organize: bool,
+    /// Write query results to a file instead of the terminal.
+    #[arg(short, long, global = true)]
+    output: Option<PathBuf>,
+    /// Output format for query results.
+    #[arg(long, global = true, value_enum)]
+    format: Option<Format>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a database in the current directory. The description guides how data is organized.
+    Init {
+        description: Vec<String>,
+        #[arg(long, value_enum, default_value = "anthropic")]
+        provider: ProviderKind,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// Add data: text, or one or more files (CSV, TSV, JSON, text).
+    Insert {
+        #[arg(required = true)]
+        input: Vec<String>,
+    },
+    /// Ask for data. End with `, file.csv` (or use -o) to save the result.
+    Select {
+        #[arg(required = true)]
+        request: Vec<String>,
+    },
+    /// Delete data.
+    Delete {
+        #[arg(required = true)]
+        request: Vec<String>,
+    },
+    /// Fix the result of an earlier command.
+    Correct {
+        #[arg(required = true)]
+        request: Vec<String>,
+    },
+    /// Organize pending inserts now.
+    Organize,
+    /// List recent operations.
+    History {
+        #[arg(default_value_t = 20)]
+        limit: usize,
+    },
+    /// Undo an operation by id (see `tud history`).
+    Undo {
+        op_id: i64,
+        /// Allow undoing a schema change, which also reverts every later operation.
+        #[arg(long)]
+        cascade: bool,
+    },
+    /// Show or dump the agent's system prompt.
+    Prompt {
+        #[command(subcommand)]
+        action: PromptCmd,
+    },
+    /// Show the configuration.
+    Config,
+    #[command(external_subcommand)]
+    Free(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum PromptCmd {
+    /// Print the effective system prompt.
+    Show,
+    /// Write the built-in prompt to ./system.md so it can be edited; TUD uses that file if present.
+    Dump {
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        eprintln!("tud: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let Some(cmd) = cli.cmd.as_ref() else {
+        use clap::CommandFactory;
+        Cli::command().print_help()?;
+        return Ok(());
+    };
+    if let Cmd::Init {
+        description,
+        provider,
+        model,
+        base_url,
+    } = cmd
+    {
+        return init(
+            &cwd,
+            &description.join(" "),
+            *provider,
+            model.clone(),
+            base_url.clone(),
+        );
+    }
+    let ws = Workspace::discover(&cwd)?;
+    let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
+    let app = App {
+        ws,
+        store,
+        cli: &cli,
+    };
+    match cmd {
+        Cmd::Init { .. } => unreachable!(),
+        Cmd::Insert { input } => app.insert(input),
+        Cmd::Select { request } => app.command(Mode::Select, &request.join(" ")),
+        Cmd::Delete { request } => app.command(Mode::Delete, &request.join(" ")),
+        Cmd::Correct { request } => app.command(Mode::Correct, &request.join(" ")),
+        Cmd::Free(words) => app.command(Mode::Free, &words.join(" ")),
+        Cmd::Organize => {
+            let provider = app.provider()?;
+            if !app.organize(provider.as_ref(), true)? {
+                println!("Nothing to organize");
+            }
+            Ok(())
+        }
+        Cmd::History { limit } => app.history(*limit),
+        Cmd::Undo { op_id, cascade } => {
+            let op = app.store.begin_op("undo", &format!("#{op_id}"), true)?;
+            match op.undo(*op_id, *cascade) {
+                Ok(msg) => {
+                    op.commit(&msg)?;
+                    println!("{}", capitalize(&msg));
+                    Ok(())
+                }
+                Err(e) => {
+                    op.rollback(&e.to_string())?;
+                    Err(e)
+                }
+            }
+        }
+        Cmd::Prompt {
+            action: PromptCmd::Show,
+        } => {
+            println!(
+                "{}",
+                agent::system_prompt(&app.store, &app.ws.system_override())?
+            );
+            Ok(())
+        }
+        Cmd::Prompt {
+            action: PromptCmd::Dump { force },
+        } => {
+            let path = app.ws.system_override();
+            if path.exists() && !force {
+                bail!(
+                    "{} already exists (use --force to overwrite)",
+                    path.display()
+                );
+            }
+            std::fs::write(&path, agent::BASE_PROMPT)?;
+            println!(
+                "Wrote {}; TUD will use it instead of the built-in prompt",
+                path.display()
+            );
+            Ok(())
+        }
+        Cmd::Config => {
+            print!("{}", toml::to_string_pretty(&app.ws.config)?);
+            let key = if app.ws.config.llm.api_key().is_some() {
+                "found"
+            } else {
+                "not found"
+            };
+            println!("# API key ({}): {key}", app.ws.config.llm.api_key_env);
+            Ok(())
+        }
+    }
+}
+
+fn init(
+    cwd: &Path,
+    description: &str,
+    provider: ProviderKind,
+    model: Option<String>,
+    base_url: Option<String>,
+) -> Result<()> {
+    let name = config::generate_name(description);
+    let mut llm = LlmConfig::defaults(provider);
+    if let Some(m) = model {
+        llm.model = m;
+    }
+    if let Some(u) = base_url {
+        llm.base_url = u;
+    }
+    let ws = Workspace::create(
+        cwd,
+        Config {
+            db: format!("{name}.sqlite"),
+            llm,
+        },
+    )?;
+    let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
+    store.init(&name, description)?;
+    println!("Database {name} created");
+    if ws.config.llm.provider == ProviderKind::Anthropic && ws.config.llm.api_key().is_none() {
+        eprintln!(
+            "note: set {} (or add it to ~/.tud/credentials.toml) before querying",
+            ws.config.llm.api_key_env
+        );
+    }
+    Ok(())
+}
+
+struct App<'c> {
+    ws: Workspace,
+    store: Store,
+    cli: &'c Cli,
+}
+
+impl App<'_> {
+    fn provider(&self) -> Result<Box<dyn llm::Provider>> {
+        llm::from_config(&self.ws.config.llm)
+    }
+
+    fn agent<'p>(&self, provider: &'p dyn llm::Provider) -> Result<Agent<'p>> {
+        let system = agent::system_prompt(&self.store, &self.ws.system_override())?;
+        Ok(Agent::new(
+            provider,
+            system,
+            self.ws.config.llm.max_turns,
+            self.cli.verbose,
+        ))
+    }
+
+    fn insert(&self, input: &[String]) -> Result<()> {
+        let files: Vec<&String> = input.iter().filter(|a| Path::new(a).is_file()).collect();
+        if !files.is_empty() && files.len() == input.len() {
+            for f in files {
+                let content = std::fs::read(f).with_context(|| format!("reading {f}"))?;
+                self.store
+                    .insert_blob(f, f, mime_for(Path::new(f), &content), &content)?;
+            }
+        } else {
+            let text = input.join(" ");
+            self.store
+                .insert_blob(&text, "command line", "text/plain", text.as_bytes())?;
+        }
+        println!("Inserted");
+        Ok(())
+    }
+
+    /// Runs an organize pass if blobs are pending. Returns whether there was anything to do.
+    fn organize(&self, provider: &dyn llm::Provider, report: bool) -> Result<bool> {
+        let pending = self.store.pending_blobs()?;
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        eprintln!("tud: organizing {} pending insert(s)...", pending.len());
+        let agent = self.agent(provider)?;
+        let op = self.store.begin_op("organize", "", true)?;
+        match agent.run(&op, Mode::Organize, "", false) {
+            Ok(outcome) => {
+                let msg = match outcome {
+                    Outcome::Reply(m) => m,
+                    Outcome::Query { message, .. } => message.unwrap_or_else(|| "organized".into()),
+                };
+                self.explain(&op.statements(), None);
+                op.commit(&msg)?;
+                self.usage(&agent);
+                if report || self.cli.verbose {
+                    println!("{msg}");
+                }
+                let left = self.store.pending_blobs()?.len();
+                if left > 0 {
+                    eprintln!("tud: {left} insert(s) are still pending");
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                op.rollback(&format!("{e:#}"))?;
+                Err(e.context(
+                    "organizing pending inserts failed; they are still stored and pending",
+                ))
+            }
+        }
+    }
+
+    fn command(&self, mode: Mode, text: &str) -> Result<()> {
+        let (request, file) = match mode {
+            Mode::Select | Mode::Free => split_output(text),
+            _ => (text.to_string(), None),
+        };
+        let output = self.cli.output.clone().or(file);
+        let is_sql = looks_like_sql(&request);
+
+        // A valid read-only query needs no model at all.
+        if is_sql
+            && matches!(mode, Mode::Select | Mode::Free)
+            && (self.cli.no_organize || self.store.pending_blobs()?.is_empty())
+            && let Ok(result) = self.store.query(&request, None)
+        {
+            self.explain(&[], Some(&request));
+            return self.show(&result, output.as_deref(), None);
+        }
+
+        let provider = self.provider()?;
+        if !self.cli.no_organize {
+            self.organize(provider.as_ref(), false)?;
+        }
+        let agent = self.agent(provider.as_ref())?;
+        let op = self
+            .store
+            .begin_op(mode.verb(), &request, mode != Mode::Select)?;
+        let outcome = match agent.run(&op, mode, &request, is_sql) {
+            Ok(o) => o,
+            Err(e) => {
+                op.rollback(&format!("{e:#}"))?;
+                return Err(e);
+            }
+        };
+        match outcome {
+            Outcome::Reply(msg) => {
+                self.explain(&op.statements(), None);
+                op.commit(&msg)?;
+                self.usage(&agent);
+                println!("{msg}");
+            }
+            Outcome::Query { sql, message } => {
+                let result = self.store.query(&sql, None)?;
+                self.explain(&op.statements(), Some(&sql));
+                op.commit(&format!("returned {} rows: {sql}", result.rows.len()))?;
+                self.usage(&agent);
+                self.show(&result, output.as_deref(), message.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn show(
+        &self,
+        result: &store::QueryResult,
+        output: Option<&Path>,
+        message: Option<&str>,
+    ) -> Result<()> {
+        if let Some(m) = message {
+            eprintln!("{m}");
+        }
+        match output {
+            Some(path) => {
+                let format = self.cli.format.unwrap_or_else(|| Format::for_path(path));
+                let mut f = std::fs::File::create(path)
+                    .with_context(|| format!("creating {}", path.display()))?;
+                render::render(result, format, &mut f)?;
+                println!("Saved {} rows to {}", result.rows.len(), path.display());
+            }
+            None => {
+                let mut out = std::io::stdout().lock();
+                render::render(result, self.cli.format.unwrap_or(Format::Table), &mut out)?;
+                out.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn explain(&self, statements: &[String], query: Option<&str>) {
+        if !self.cli.explain {
+            return;
+        }
+        for s in statements {
+            eprintln!("-- ran:\n{s}");
+        }
+        if let Some(q) = query {
+            eprintln!("-- query:\n{q}");
+        }
+    }
+
+    fn usage(&self, agent: &Agent) {
+        if self.cli.verbose {
+            let u = agent.usage();
+            eprintln!(
+                "tud: {} input tokens, {} output tokens",
+                u.input_tokens, u.output_tokens
+            );
+        }
+    }
+
+    fn history(&self, limit: usize) -> Result<()> {
+        let ops = self.store.list_ops(limit)?;
+        if ops.is_empty() {
+            println!("(no operations yet)");
+            return Ok(());
+        }
+        let mut t = comfy_table::Table::new();
+        t.load_style(comfy_table::presets::UTF8_FULL_CONDENSED)
+            .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
+            .set_header(["id", "when", "verb", "status", "request", "result"]);
+        for o in ops {
+            let status = if o.had_ddl {
+                format!("{} (schema)", o.status)
+            } else {
+                o.status
+            };
+            t.add_row([
+                o.id.to_string(),
+                o.ts,
+                o.verb,
+                status,
+                truncate(&o.input, 60),
+                truncate(o.summary.as_deref().unwrap_or(""), 80),
+            ]);
+        }
+        println!("{t}");
+        Ok(())
+    }
+}
+
+/// Splits a trailing `, file.csv` off a request, as in `tud select 'all employees', staff.csv`.
+fn split_output(text: &str) -> (String, Option<PathBuf>) {
+    const EXTS: &[&str] = &[".csv", ".tsv", ".json", ".txt"];
+    if let Some(idx) = text.rfind(',') {
+        let tail = text[idx + 1..].trim();
+        if !tail.is_empty()
+            && !tail.contains(char::is_whitespace)
+            && EXTS.iter().any(|e| tail.to_lowercase().ends_with(e))
+        {
+            return (text[..idx].trim().to_string(), Some(PathBuf::from(tail)));
+        }
+    }
+    (text.trim().to_string(), None)
+}
+
+fn looks_like_sql(text: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "select", "with", "insert", "update", "delete", "create", "drop", "alter", "replace",
+    ];
+    let mut words = text.split_whitespace();
+    let first = words.next().unwrap_or("").to_lowercase();
+    KEYWORDS.contains(&first.as_str()) && words.next().is_some()
+}
+
+fn mime_for(path: &Path, content: &[u8]) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase());
+    match ext.as_deref() {
+        Some("csv") => "text/csv",
+        Some("tsv") | Some("tab") => "text/tab-separated-values",
+        Some("json") => "application/json",
+        Some("jsonl") | Some("ndjson") => "application/x-ndjson",
+        Some("md") => "text/markdown",
+        _ if std::str::from_utf8(content).is_ok() => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let flat = s.replace('\n', " ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        flat.chars().take(max - 1).collect::<String>() + "…"
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_file_suffix() {
+        assert_eq!(
+            split_output("all employees with surname Smith, smiths.csv"),
+            (
+                "all employees with surname Smith".into(),
+                Some(PathBuf::from("smiths.csv"))
+            )
+        );
+        assert_eq!(split_output("Smith, Bob and Mary").1, None);
+        assert_eq!(split_output("all employees").0, "all employees");
+    }
+
+    #[test]
+    fn sql_detection() {
+        assert!(looks_like_sql("SELECT * FROM employees"));
+        assert!(looks_like_sql("delete from x where id=1"));
+        assert!(!looks_like_sql("all employees"));
+        assert!(!looks_like_sql("select"));
+    }
+}

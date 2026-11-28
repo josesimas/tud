@@ -1,0 +1,357 @@
+//! The agentic loop: sends the request plus tools to the model, runs the tool calls against
+//! the current operation, and stops at `reply` or `return_query`.
+
+mod tools;
+
+use std::cell::Cell;
+use std::path::Path;
+
+use anyhow::{Result, bail};
+
+use crate::llm::{Block, Message, Provider, Role, StopReason, Usage};
+use crate::store::{Op, Store};
+
+pub const BASE_PROMPT: &str = include_str!("../../prompts/system.md");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Organize,
+    Select,
+    Delete,
+    Correct,
+    Free,
+}
+
+impl Mode {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Mode::Organize => "organize",
+            Mode::Select => "select",
+            Mode::Delete => "delete",
+            Mode::Correct => "correct",
+            Mode::Free => "free",
+        }
+    }
+
+    fn instructions(self) -> &'static str {
+        match self {
+            Mode::Organize => {
+                "Organize every pending blob listed above, mark each one organized or failed, then \
+                 reply with a one-line summary of what was stored where."
+            }
+            Mode::Select => {
+                "This command is read-only. Answer with return_query, or reply if the request \
+                 can't be answered from this data."
+            }
+            Mode::Delete => "Delete what the request describes, then reply with what was deleted.",
+            Mode::Correct => {
+                "The person is correcting an earlier command. Check list_operations, fix it, and \
+                 reply with what changed."
+            }
+            Mode::Free => {
+                "No verb was given. Decide what the person wants: for questions about the data \
+                 finish with return_query; otherwise make the change and reply."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Reply(String),
+    Query {
+        sql: String,
+        message: Option<String>,
+    },
+}
+
+pub struct Agent<'a> {
+    provider: &'a dyn Provider,
+    system: String,
+    max_turns: u32,
+    verbose: bool,
+    usage: Cell<Usage>,
+}
+
+impl<'a> Agent<'a> {
+    pub fn new(provider: &'a dyn Provider, system: String, max_turns: u32, verbose: bool) -> Self {
+        Agent {
+            provider,
+            system,
+            max_turns,
+            verbose,
+            usage: Cell::new(Usage::default()),
+        }
+    }
+
+    pub fn usage(&self) -> Usage {
+        self.usage.get()
+    }
+
+    pub fn run(&self, op: &Op, mode: Mode, request: &str, is_sql: bool) -> Result<Outcome> {
+        let store = op.store();
+        let defs = tools::definitions(mode);
+        let mut messages = vec![Message::user_text(first_message(
+            store, mode, request, is_sql,
+        )?)];
+        for _ in 0..self.max_turns {
+            let resp = self.provider.complete(&self.system, &messages, &defs)?;
+            let mut u = self.usage.get();
+            u += resp.usage;
+            self.usage.set(u);
+            let calls: Vec<(String, String, serde_json::Value)> = resp
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ToolUse { id, name, input } => {
+                        Some((id.clone(), name.clone(), input.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let text: String = resp
+                .content
+                .iter()
+                .filter_map(|b| {
+                    if let Block::Text(t) = b {
+                        Some(t.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            messages.push(Message {
+                role: Role::Assistant,
+                content: resp.content,
+            });
+            if calls.is_empty() {
+                if resp.stop == StopReason::MaxTokens {
+                    bail!(
+                        "the model's response was cut off (raise max_tokens in .tud/config.toml)"
+                    );
+                }
+                if text.trim().is_empty() {
+                    bail!("the model stopped without answering");
+                }
+                return Ok(Outcome::Reply(text.trim().to_string()));
+            }
+            let mut results = Vec::new();
+            let mut outcome = None;
+            for (id, name, input) in calls {
+                if self.verbose {
+                    eprintln!("tud> {name} {}", abbreviate(&input.to_string(), 400));
+                }
+                let (content, is_error) = match tools::call(op, mode, &name, &input) {
+                    Ok(tools::Step::Continue(s)) => (s, false),
+                    Ok(tools::Step::Done(o)) => {
+                        outcome.get_or_insert(o);
+                        ("done".to_string(), false)
+                    }
+                    Err(e) => (format!("{e:#}"), true),
+                };
+                if self.verbose {
+                    let tag = if is_error { "error" } else { "ok" };
+                    eprintln!("tud< {tag}: {}", abbreviate(&content, 400));
+                }
+                results.push(Block::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                });
+            }
+            messages.push(Message {
+                role: Role::User,
+                content: results,
+            });
+            if let Some(o) = outcome {
+                return Ok(o);
+            }
+        }
+        bail!(
+            "gave up after {} turns without finishing; nothing was changed",
+            self.max_turns
+        )
+    }
+}
+
+/// The base prompt (or `./system.md`), plus the database description and learned notes.
+pub fn system_prompt(store: &Store, override_path: &Path) -> Result<String> {
+    let base = match std::fs::read_to_string(override_path) {
+        Ok(s) => s,
+        Err(_) => BASE_PROMPT.to_string(),
+    };
+    let mut out = base;
+    out.push_str("\n\n## This database\n\n");
+    out.push_str(&format!(
+        "Name: {}\n",
+        store.meta("name")?.unwrap_or_default()
+    ));
+    let desc = store.meta("description")?.unwrap_or_default();
+    if !desc.is_empty() {
+        out.push_str(&format!("Description from its owner: {desc}\n"));
+    }
+    let notes = store.notes()?;
+    if !notes.is_empty() {
+        out.push_str("\n## Conventions you saved earlier\n\n");
+        for n in notes {
+            out.push_str(&format!("- {n}\n"));
+        }
+    }
+    Ok(out)
+}
+
+fn first_message(store: &Store, mode: Mode, request: &str, is_sql: bool) -> Result<String> {
+    let mut m = format!("<command>{}</command>\n", mode.verb());
+    if !request.is_empty() {
+        let kind = if is_sql { " kind=\"sql\"" } else { "" };
+        m.push_str(&format!("<request{kind}>{request}</request>\n"));
+    }
+    m.push_str(&format!(
+        "\n<schema>\n{}</schema>\n",
+        tools::schema_text(store)?
+    ));
+    if mode == Mode::Organize {
+        m.push_str(&format!(
+            "\n<pending_blobs>\n{}</pending_blobs>\n",
+            tools::pending_text(store)?
+        ));
+    }
+    m.push('\n');
+    m.push_str(mode.instructions());
+    Ok(m)
+}
+
+fn abbreviate(s: &str, max: usize) -> String {
+    let flat = s.replace('\n', " ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        flat.chars().take(max).collect::<String>() + "…"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::mock::Scripted;
+    use serde_json::json;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("t.sqlite"), dir.path().join("snap")).unwrap();
+        s.init("t", "CRM").unwrap();
+        (dir, s)
+    }
+
+    fn run(s: &Store, p: &Scripted, mode: Mode, req: &str) -> Outcome {
+        let agent = Agent::new(p, "sys".into(), 10, false);
+        let op = s.begin_op(mode.verb(), req, mode != Mode::Select).unwrap();
+        let out = agent.run(&op, mode, req, false).unwrap();
+        op.commit("ok").unwrap();
+        out
+    }
+
+    #[test]
+    fn organize_csv_then_select_delete_correct() {
+        let (_d, s) = store();
+        s.insert_blob(
+            "employees.csv",
+            "employees.csv",
+            "text/csv",
+            b"name,surname\nBob,Smith\nMary,Gaugin\nGeorge,Finch\nGary,Smith\n",
+        )
+        .unwrap();
+
+        let p = Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({"sql": "CREATE TABLE employees (id INTEGER PRIMARY KEY AUTOINCREMENT, first_name TEXT, last_name TEXT)"}),
+            )],
+            vec![
+                (
+                    "bulk_load",
+                    json!({"blob_id": 1, "table": "employees", "columns": [
+                    {"column": "first_name", "source": "name"}, {"column": "last_name", "source": "surname"}]}),
+                ),
+                (
+                    "update_catalog",
+                    json!({"table": "employees", "description": "staff", "blob_ids": [1]}),
+                ),
+                ("mark_blob", json!({"id": 1, "status": "organized"})),
+            ],
+            vec![("reply", json!({"message": "Stored 4 employees"}))],
+        ]);
+        assert_eq!(
+            run(&s, &p, Mode::Organize, ""),
+            Outcome::Reply("Stored 4 employees".into())
+        );
+        assert!(s.pending_blobs().unwrap().is_empty());
+
+        // select is read-only: writes are refused, the query is validated before it's accepted
+        let p = Scripted::new(vec![
+            vec![("sql_execute", json!({"sql": "DELETE FROM employees"}))],
+            vec![("return_query", json!({"sql": "SELECT nope FROM employees"}))],
+            vec![(
+                "return_query",
+                json!({"sql": "SELECT id, first_name FROM employees ORDER BY id"}),
+            )],
+        ]);
+        let out = run(&s, &p, Mode::Select, "all employees");
+        assert!(matches!(out, Outcome::Query { .. }));
+        let seen = p.seen.borrow();
+        let first_results = &seen[1].last().unwrap().content;
+        assert!(matches!(
+            &first_results[0],
+            Block::ToolResult { is_error: true, .. }
+        ));
+        drop(seen);
+
+        let p = Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({"sql": "DELETE FROM employees WHERE last_name = 'Smith'"}),
+            )],
+            vec![(
+                "reply",
+                json!({"message": "Deleted employees Bob Smith and Gary Smith"}),
+            )],
+        ]);
+        run(&s, &p, Mode::Delete, "employee with Smith surname");
+        assert_eq!(
+            s.query("SELECT * FROM employees", None).unwrap().rows.len(),
+            2
+        );
+
+        let p = Scripted::new(vec![
+            vec![("list_operations", json!({}))],
+            vec![("undo_operation", json!({"op_id": 4}))],
+            vec![(
+                "sql_execute",
+                json!({"sql": "DELETE FROM employees WHERE first_name = 'Bob'"}),
+            )],
+            vec![(
+                "reply",
+                json!({"message": "Corrected, Gary Smith was undeleted"}),
+            )],
+        ]);
+        run(&s, &p, Mode::Correct, "I meant to delete only Bob Smith");
+        let r = s
+            .query("SELECT first_name FROM employees ORDER BY id", None)
+            .unwrap();
+        let names: Vec<_> = r.rows.iter().map(|r| format!("{:?}", r[0])).collect();
+        assert_eq!(
+            names,
+            ["Text(\"Mary\")", "Text(\"George\")", "Text(\"Gary\")"]
+        );
+    }
+
+    #[test]
+    fn plain_text_answer_is_a_reply_and_budget_is_enforced() {
+        let (_d, s) = store();
+        let p = Scripted::new(vec![vec![("describe_schema", json!({}))]; 3]);
+        let agent = Agent::new(&p, "sys".into(), 2, false);
+        let op = s.begin_op("free", "x", true).unwrap();
+        assert!(agent.run(&op, Mode::Free, "x", false).is_err());
+    }
+}

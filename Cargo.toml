@@ -1,0 +1,24 @@
+[package]
+name = "tud"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+comfy-table = "8.0.1"
+csv = "1.4.0"
+directories = "6.0.0"
+rusqlite = { version = "0.43.0", features = ["bundled", "session", "hooks", "serde_json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+ureq = { version = "3.5.2", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

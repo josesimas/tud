@@ -1,0 +1,164 @@
+//! Provider-neutral chat types and the backends that speak them.
+
+mod anthropic;
+#[cfg(test)]
+pub mod mock;
+mod openai;
+
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+use crate::config::{LlmConfig, ProviderKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Text(String),
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        is_error: bool,
+    },
+    /// A provider-specific block (e.g. Anthropic `thinking`) that must be sent back unchanged.
+    Opaque(Value),
+}
+
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub role: Role,
+    pub content: Vec<Block>,
+}
+
+impl Message {
+    pub fn user_text(text: impl Into<String>) -> Self {
+        Message {
+            role: Role::User,
+            content: vec![Block::Text(text.into())],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    Refusal,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, o: Usage) {
+        self.input_tokens += o.input_tokens;
+        self.output_tokens += o.output_tokens;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub content: Vec<Block>,
+    pub stop: StopReason,
+    pub usage: Usage,
+}
+
+pub trait Provider {
+    fn complete(&self, system: &str, messages: &[Message], tools: &[ToolDef]) -> Result<Response>;
+}
+
+pub fn from_config(cfg: &LlmConfig) -> Result<Box<dyn Provider>> {
+    let key = cfg.api_key();
+    Ok(match cfg.provider {
+        ProviderKind::Anthropic => {
+            let Some(key) = key else {
+                bail!(
+                    "no API key: set {} or add it to ~/.tud/credentials.toml",
+                    cfg.api_key_env
+                );
+            };
+            Box::new(anthropic::Anthropic::new(cfg.clone(), key))
+        }
+        ProviderKind::Openai => Box::new(openai::OpenAi::new(cfg.clone(), key)),
+    })
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .into()
+}
+
+/// POSTs JSON, retrying rate limits, overloads and server errors with backoff.
+fn post_json(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &Value,
+) -> Result<Value> {
+    let mut delay = Duration::from_secs(2);
+    for attempt in 0.. {
+        let mut req = agent.post(url).header("content-type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        let mut resp = match req.send_json(body) {
+            Ok(r) => r,
+            Err(e) if attempt < 3 => {
+                eprintln!("tud: request failed ({e}), retrying");
+                std::thread::sleep(delay);
+                delay *= 2;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let text = resp
+            .body_mut()
+            .with_config()
+            .limit(64 << 20)
+            .read_to_string()?;
+        if (200..300).contains(&status) {
+            return Ok(serde_json::from_str(&text)?);
+        }
+        let retryable = status == 408 || status == 429 || status >= 500;
+        if retryable && attempt < 3 {
+            std::thread::sleep(retry_after.unwrap_or(delay));
+            delay *= 2;
+            continue;
+        }
+        bail!("LLM request failed with HTTP {status}: {text}");
+    }
+    unreachable!()
+}

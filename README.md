@@ -66,3 +66,37 @@ Backing this is an agentic loop that decides how the data is stored. This loop i
 ## Internals
 
 The cli is self contained and it is a single portable executable. The agentic loop is driven by a system prompt that is in the executable but can be dumped and replaced if a file called system.md is in the database folder. The configuration of the backing LLM is saved under .tud.
+
+## Building
+
+TUD is written in Rust and builds to a single executable with SQLite bundled:
+
+```console
+$ cargo build --release
+$ ./target/release/tud --help
+```
+
+The implementation plan is in [docs/PLAN.md](docs/PLAN.md).
+
+## Configuration
+
+`tud init` writes `.tud/config.toml` next to the database. By default it uses Claude (`claude-opus-5-5`) and reads the key from `ANTHROPIC_API_KEY`, or from `~/.tud/credentials.toml` (`ANTHROPIC_API_KEY = "..."`). Any OpenAI-compatible endpoint works too, e.g. a local Ollama:
+
+```console
+$ tud init --provider openai --base-url http://localhost:11434/v1 --model qwen3 'my recipes'
+```
+
+`tud prompt dump` writes the built-in system prompt to `./system.md`; edit it and TUD uses it instead.
+
+## Housekeeping commands
+
+```console
+$ tud organize          # organize pending inserts now (otherwise it happens on the next command)
+$ tud history           # recent operations
+$ tud undo 5            # revert operation 5 without involving the LLM
+$ tud --explain select 'all employees'   # also show the SQL that ran
+$ tud -v delete '...'   # show every tool call the agent makes
+```
+
+Every command runs in one transaction and is journaled as a SQLite session changeset, so any data change can be reverted precisely. Commands that change the schema also keep a snapshot in `.tud/snapshots/`.
+

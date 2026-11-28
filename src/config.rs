@@ -1,0 +1,249 @@
+//! Workspace discovery, `.tud/config.toml`, credentials and database naming.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+pub const TUD_DIR: &str = ".tud";
+pub const CONFIG_FILE: &str = "config.toml";
+pub const SYSTEM_OVERRIDE: &str = "system.md";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Anthropic,
+    /// Any OpenAI-compatible chat completions endpoint (Ollama, llama.cpp, OpenAI, ...).
+    Openai,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmConfig {
+    pub provider: ProviderKind,
+    pub model: String,
+    pub base_url: String,
+    /// Name of the environment variable holding the API key (not the key itself).
+    pub api_key_env: String,
+    pub max_tokens: u32,
+    pub max_turns: u32,
+    /// Anthropic `output_config.effort` (low | medium | high | xhigh | max).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Anthropic server-side refusal fallbacks (`fallbacks: "default"`).
+    #[serde(default)]
+    pub fallbacks: bool,
+}
+
+impl LlmConfig {
+    pub fn defaults(provider: ProviderKind) -> Self {
+        match provider {
+            ProviderKind::Anthropic => LlmConfig {
+                provider,
+                model: "claude-opus-5-5".into(),
+                base_url: "https://api.anthropic.com".into(),
+                api_key_env: "ANTHROPIC_API_KEY".into(),
+                max_tokens: 16000,
+                max_turns: 40,
+                effort: Some("medium".into()),
+                fallbacks: true,
+            },
+            ProviderKind::Openai => LlmConfig {
+                provider,
+                model: "qwen3".into(),
+                base_url: "http://localhost:11434/v1".into(),
+                api_key_env: "OPENAI_API_KEY".into(),
+                max_tokens: 8000,
+                max_turns: 40,
+                effort: None,
+                fallbacks: false,
+            },
+        }
+    }
+
+    /// The API key from the environment, falling back to `~/.tud/credentials.toml`.
+    pub fn api_key(&self) -> Option<String> {
+        if let Ok(v) = std::env::var(&self.api_key_env)
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+        let path = home_tud_dir()?.join("credentials.toml");
+        let text = std::fs::read_to_string(path).ok()?;
+        let creds: HashMap<String, String> = toml::from_str(&text).ok()?;
+        creds.get(&self.api_key_env).cloned()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// Database file name, relative to the workspace root.
+    pub db: String,
+    pub llm: LlmConfig,
+}
+
+/// A directory containing `.tud/config.toml` and the database file.
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub root: PathBuf,
+    pub config: Config,
+}
+
+impl Workspace {
+    /// Walks up from `start` looking for `.tud/config.toml`, like git does for `.git`.
+    pub fn discover(start: &Path) -> Result<Workspace> {
+        let mut dir = Some(start);
+        while let Some(d) = dir {
+            let cfg = d.join(TUD_DIR).join(CONFIG_FILE);
+            if cfg.is_file() {
+                return Workspace::load(d);
+            }
+            dir = d.parent();
+        }
+        bail!("no TUD database found here or in any parent directory (run `tud init` first)")
+    }
+
+    pub fn load(root: &Path) -> Result<Workspace> {
+        let path = root.join(TUD_DIR).join(CONFIG_FILE);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let config: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Ok(Workspace {
+            root: root.to_path_buf(),
+            config,
+        })
+    }
+
+    pub fn create(root: &Path, config: Config) -> Result<Workspace> {
+        let dir = root.join(TUD_DIR);
+        if dir.join(CONFIG_FILE).exists() {
+            bail!("a TUD database already exists in {}", root.display());
+        }
+        std::fs::create_dir_all(dir.join("snapshots"))?;
+        std::fs::write(dir.join(CONFIG_FILE), toml::to_string_pretty(&config)?)?;
+        std::fs::write(dir.join(".gitignore"), "snapshots/\n")?;
+        Ok(Workspace {
+            root: root.to_path_buf(),
+            config,
+        })
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join(&self.config.db)
+    }
+
+    pub fn snapshot_dir(&self) -> PathBuf {
+        self.root.join(TUD_DIR).join("snapshots")
+    }
+
+    pub fn system_override(&self) -> PathBuf {
+        self.root.join(SYSTEM_OVERRIDE)
+    }
+}
+
+fn home_tud_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| b.home_dir().join(TUD_DIR))
+}
+
+const STOPWORDS: &[&str] = &[
+    "this", "that", "is", "a", "an", "the", "of", "for", "with", "and", "or", "to", "in", "on",
+    "my", "our", "database", "db", "data", "etc", "it", "be", "will", "about", "from", "some",
+];
+
+/// Derives a short name like `CRM-ERP-hrume` from the init description.
+///
+/// Acronyms (all-caps words) win; otherwise the first two significant words are used.
+pub fn generate_name(description: &str) -> String {
+    let words: Vec<&str> = description
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let acronyms: Vec<String> = words
+        .iter()
+        .filter(|w| {
+            w.len() >= 2
+                && w.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        })
+        .take(3)
+        .map(|w| w.to_string())
+        .collect();
+    let parts = if !acronyms.is_empty() {
+        acronyms
+    } else {
+        words
+            .iter()
+            .filter(|w| w.len() > 2 && !STOPWORDS.contains(&w.to_lowercase().as_str()))
+            .take(2)
+            .map(|w| {
+                let mut c = w.chars();
+                let first = c.next().unwrap().to_uppercase().to_string();
+                first + &c.as_str().to_lowercase()
+            })
+            .collect()
+    };
+    let stem = if parts.is_empty() {
+        "tud".to_string()
+    } else {
+        parts.join("-")
+    };
+    format!("{stem}-{}", random_suffix(5))
+}
+
+fn random_suffix(len: usize) -> String {
+    let mut out = String::with_capacity(len);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    let mut x = hasher.finish();
+    for _ in 0..len {
+        out.push((b'a' + (x % 26) as u8) as char);
+        x /= 26;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_prefers_acronyms() {
+        let n = generate_name("This is a CRM/ERP database with employees, customers, orders");
+        assert!(n.starts_with("CRM-ERP-"), "{n}");
+        assert_eq!(n.len(), "CRM-ERP-".len() + 5);
+    }
+
+    #[test]
+    fn name_falls_back_to_words() {
+        let n = generate_name("my recipe collection and shopping lists");
+        assert!(n.starts_with("Recipe-Collection-"), "{n}");
+    }
+
+    #[test]
+    fn name_without_description() {
+        assert!(generate_name("").starts_with("tud-"));
+    }
+
+    #[test]
+    fn workspace_roundtrip_and_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            db: "x.sqlite".into(),
+            llm: LlmConfig::defaults(ProviderKind::Anthropic),
+        };
+        Workspace::create(dir.path(), cfg).unwrap();
+        let sub = dir.path().join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ws = Workspace::discover(&sub).unwrap();
+        assert_eq!(ws.config.db, "x.sqlite");
+        assert_eq!(ws.config.llm.model, "claude-opus-5-5");
+        assert!(Workspace::create(dir.path(), ws.config.clone()).is_err());
+    }
+}
