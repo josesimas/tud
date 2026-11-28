@@ -12,8 +12,10 @@ directories = "6.0.0"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 ratatui = "0.29"
 rusqlite = { version = "0.43.0", features = ["bundled", "session", "hooks", "serde_json"] }
+rustyline = { version = "17", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+shlex = "1.3"
 toml = "1.2.3"
 ureq = { version = "3.5.2", features = ["json"] }
 

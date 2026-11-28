@@ -74,6 +74,27 @@ Organized 3 of 3 new file(s)
 
 Large files report their progress as they load. Files already loaded with the same content are skipped, so you can keep dropping files into the folder and run `tud load` again. `-r` includes subfolders.
 
+### Interactive use
+
+Run `tud` on its own for a prompt, like Python's. Type commands without `tud` in front and without quotes; anything that isn't a command is a free-form request:
+
+```console
+$ tud
+TUD 0.1.0. Type a command or just ask; help lists the commands, Ctrl-D leaves.
+Database CRM-ERP-hrume, model claude-opus-5-5 via anthropic.
+CRM-ERP-hrume> insert Bob Smith joined sales today
+Inserted
+CRM-ERP-hrume> select all employees with surname Smith, smiths.csv
+Saved 2 rows to smiths.csv
+CRM-ERP-hrume> who's been with us longest?
+...
+CRM-ERP-hrume> undo 5
+```
+
+The prompt shows the database in use; `cd` moves to another folder (and so another database). Options go in front of a line (`-v select ...`), or after `tud` to apply to every line. Arrow keys recall earlier lines, also from earlier sessions (kept in `~/.tud/history.txt`), and Tab completes commands and file names. `help` lists the commands and `exit` or Ctrl-D leaves.
+
+Lines can also come from a file: `tud < steps.txt` runs them in order (blank lines and `#` comments are skipped) and stops at the first one that fails.
+
 ## How it works
 
 TUD is a command line interface that stores the data in a generic blob record of a sqlite database. Then a separate process looks at the contents of each blob and builds tables from its contents. When the user asks for data TUD looks in the schema for it and returns a set (which can be empty). The user can further interrogate the set or absence thereof.

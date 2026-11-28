@@ -10,6 +10,7 @@ mod logins;
 mod optimise;
 mod progress;
 mod render;
+mod repl;
 mod store;
 mod tui;
 
@@ -189,13 +190,20 @@ enum PromptCmd {
 
 fn main() {
     let cli = Cli::parse();
-    if let Err(e) = run(cli) {
+    // `tud` on its own (options aside) is an interactive prompt.
+    let result = if cli.cmd.is_none() {
+        repl::main(std::env::args().skip(1).collect())
+    } else {
+        run(cli, false)
+    };
+    if let Err(e) = result {
         eprintln!("tud: {e:#}");
         std::process::exit(1);
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+/// Runs one command. `interactive` is set for lines typed at the `tud` prompt.
+fn run(cli: Cli, interactive: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let Some(cmd) = cli.cmd.as_ref() else {
         use clap::CommandFactory;
@@ -219,7 +227,14 @@ fn run(cli: Cli) -> Result<()> {
                 base_url.clone(),
             );
         }
-        Cmd::Cli { args } => std::process::exit(cli::main(args)),
+        Cmd::Cli { args } => {
+            let code = cli::main(args);
+            // At the prompt a failure is already reported (as JSON) and the session goes on.
+            if !interactive {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         Cmd::Tui => return tui::run(&cwd),
         _ => {}
     }
