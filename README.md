@@ -10,9 +10,39 @@ Backing this is an agentic loop that decides how the data is stored. This loop i
 
 ## Commands
 
-Start a database (the description is optional but useful):
+Start a database (the description is optional but useful because it becomes part of the memory or skill of the database):
 
 ```console
 $ tud init 'This is a CRM/ERP database with employees, customers, orders, invoices, stock, etc'
 Database CRM-ERP-hrume created
+```
+
+Add data:
+
+```console
+$ tud insert 'employees Bob Smith, Mary Gaugin, George Finch'
+Inserted
+```
+
+Add data from a file:
+
+```console
+$ tud insert employees.csv
+Inserted
+```
+
+Select data:
+
+```console
+$ tud select 'all employees'
+1, "Bob Smith"
+2, "Mary Gaugin"
+3, "George Finch"
+```
+
+Delete data:
+
+```console
+$ tud delete 'employee with Finch surname'
+Deleted employee George Finch
 ```
