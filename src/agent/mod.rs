@@ -65,7 +65,11 @@ impl Mode {
             }
             Mode::Free => {
                 "No verb was given. Decide what the person wants: for questions about the data \
-                 finish with return_query; otherwise make the change and reply."
+                 finish with return_query. If it asks to create, add, record or register \
+                 something, write it to the database (creating the table and its links to other \
+                 tables if none fits, as the system prompt describes) and reply with what was \
+                 stored and its id; don't just show what it would look like. Otherwise make the \
+                 change and reply."
             }
             Mode::Optimise => {
                 "Suggest indexes that would make the queries listed in the request faster, using \

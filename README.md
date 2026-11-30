@@ -116,7 +116,7 @@ $ cargo build --release
 $ ./target/release/tud --help
 ```
 
-The implementation plan is in [docs/PLAN.md](docs/PLAN.md).
+The implementation plan is in [docs/PLAN.md](docs/PLAN.md), and a block diagram of how the parts fit together is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Configuration
 
