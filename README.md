@@ -21,7 +21,7 @@ Inserted
 Select data:
 
 ```console
-$ tud select 'all employees'
+$ tud select all employees
 1, "Bob Smith"
 2, "Mary Gaugin"
 3, "George Finch"
@@ -31,9 +31,9 @@ $ tud select 'all employees'
 Delete data:
 
 ```console
-$ tud delete 'employee with Smith surname'
+$ tud delete employee with Smith surname
 Deleted employees Bob Smith and Gary Smith
-$ tud correct 'I meant to delete only Bob Smith'
+$ tud correct I meant to delete only Bob Smith
 Corrected, Gary Smith was undeleted
 ```
 
