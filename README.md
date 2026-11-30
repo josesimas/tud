@@ -59,11 +59,15 @@ The extension picks the format: `.csv`, `.tsv`, `.json`, or `.xlsx` for an Excel
 
 `insert` and `load` read Excel and OpenDocument spreadsheets (`.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`). Each sheet with data is stored as its own CSV, named like `sales.xlsx#Q1`, and organized like any other file. Dates become ISO dates, booleans 1/0, formulas their last calculated value, and empty rows and columns are dropped, as are title lines above the header row.
 
+### PDFs
+
+`insert` and `load` also read PDFs: TUD extracts the text of each page (marked `--- page N of M ---`) and the model organizes it like any other text, for example an invoice into invoices and invoice lines. Tables in a PDF arrive as lines of values, so the model works out the columns. Scanned PDFs have no text to extract and are refused with a message; `load` skips them (and any damaged file) and carries on with the rest.
+
 The examples above have a verb for every interaction but even that is optional. You can simple write what you want and TUD will strive to do the right thing. TUD also accepts SQL even if it is incorrect and it will tell you if it can't process it. The database is a Sqlite database that is created in place. It contains your data and metadata about the whole process.
 
 ### Loading a folder
 
-Drop CSV, tab-delimited (`.tsv`, `.tab`, or `.txt` that turns out to be tab- or comma-delimited), JSON or spreadsheet files into a folder and load them all at once. Unlike `insert`, `load` organizes them straight away, a few files per model run (`--batch`, default 8):
+Drop CSV, tab-delimited (`.tsv`, `.tab`, or `.txt` that turns out to be tab- or comma-delimited), JSON, spreadsheet or PDF files into a folder and load them all at once. Unlike `insert`, `load` organizes them straight away, a few files per model run (`--batch`, default 8):
 
 ```console
 $ tud load dumps/

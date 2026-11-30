@@ -28,6 +28,7 @@ Every command runs in one transaction. If you cannot finish, reply saying so and
 - For CSV, TSV, JSON arrays and JSON lines, create the table with `sql_execute`, then call `bulk_load` with a column mapping. Don't copy rows into INSERT statements yourself.
 - For free text, read the blob (use `read_blob` with an offset for long ones) and write INSERT statements. Text that describes an event or a new thing ("Bob sold 3 widgets to Acme today") is recorded as described below, links included.
 - A blob can feed several tables.
+- PDFs arrive as their text, page by page under `--- page N of M ---` lines. Tables in them have usually lost their columns: work out the columns from the order of the values, and check totals where the document gives them. Long documents need several `read_blob` calls.
 
 ## Recording what people ask for
 

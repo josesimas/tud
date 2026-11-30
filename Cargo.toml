@@ -11,6 +11,7 @@ comfy-table = "8.0.1"
 csv = "1.4.0"
 directories = "6.0.0"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+pdf-extract = "0.12.1"
 ratatui = "0.29"
 rusqlite = { version = "0.43.0", features = ["bundled", "session", "hooks", "serde_json"] }
 rust_xlsxwriter = "0.105"

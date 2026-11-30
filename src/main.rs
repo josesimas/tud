@@ -9,6 +9,7 @@ mod excel;
 mod llm;
 mod logins;
 mod optimise;
+mod pdf;
 mod progress;
 mod render;
 mod repl;
@@ -440,7 +441,7 @@ impl App<'_> {
         let files: Vec<&String> = input.iter().filter(|a| Path::new(a).is_file()).collect();
         if !files.is_empty() && files.len() == input.len() {
             for f in files {
-                for item in read_input(Path::new(f))? {
+                for item in read_input(Path::new(f)).with_context(|| format!("reading {f}"))? {
                     self.store
                         .insert_blob(&item.source, &item.source, item.mime, &item.content)?;
                 }
@@ -459,7 +460,7 @@ impl App<'_> {
         let started = std::time::Instant::now();
         let files = collect_files(paths, recursive)?;
         if files.is_empty() {
-            bail!("no CSV, TSV, JSON or spreadsheet files found");
+            bail!("no CSV, TSV, JSON, spreadsheet or PDF files found");
         }
         eprintln!("tud: found {} file(s)", files.len());
         let mut ids = Vec::new();
@@ -470,12 +471,19 @@ impl App<'_> {
             if size >= progress::LARGE {
                 eprintln!("tud: reading {source} ({})...", progress::size(size));
             }
-            let items = read_input(f)?;
+            // One unreadable file (a scan, a damaged workbook) doesn't stop the rest.
+            let items = match read_input(f) {
+                Ok(items) => items,
+                Err(e) => {
+                    eprintln!("tud: skipping {source}: {e:#}");
+                    continue;
+                }
+            };
             if excel::is_spreadsheet(f) {
                 eprintln!("tud: {source}: {} sheet(s) with data", items.len());
             }
             for item in items {
-                if !LOADABLE.contains(&item.mime) {
+                if !LOADABLE.contains(&item.mime) && !pdf::is_pdf(Path::new(&item.source)) {
                     eprintln!("tud: skipping {}: it isn't CSV, TSV or JSON", item.source);
                     continue;
                 }
@@ -1135,6 +1143,7 @@ const LOADABLE: &[&str] = &[
 /// Extensions `tud load` picks up from a folder (`.txt` only if it turns out delimited).
 const LOAD_EXTS: &[&str] = &[
     "csv", "tsv", "tab", "txt", "json", "jsonl", "ndjson", "xlsx", "xlsm", "xls", "xlsb", "ods",
+    "pdf",
 ];
 
 /// Something to store as a blob: a file, or one sheet of a spreadsheet as CSV.
@@ -1144,9 +1153,24 @@ struct Input {
     content: Vec<u8>,
 }
 
-/// The blobs a file becomes: itself, or each sheet with data (`book.xlsx#Sheet1`) as CSV.
+/// The blobs a file becomes: itself, each sheet with data (`book.xlsx#Sheet1`) as CSV, or a
+/// PDF's text.
 fn read_input(path: &Path) -> Result<Vec<Input>> {
     let source = path.display().to_string();
+    if pdf::is_pdf(path) {
+        let size = path.metadata().map_or(0, |m| m.len());
+        if size >= progress::LARGE {
+            eprintln!(
+                "tud: reading the text of {source} ({})...",
+                progress::size(size)
+            );
+        }
+        return Ok(vec![Input {
+            source,
+            mime: "text/plain",
+            content: pdf::text(path)?.into_bytes(),
+        }]);
+    }
     if excel::is_spreadsheet(path) {
         let sheets = excel::sheets(path)?;
         if sheets.is_empty() {
@@ -1323,7 +1347,7 @@ mod tests {
         for f in [
             "b.csv",
             "a.tsv",
-            "notes.pdf",
+            "photo.png",
             ".hidden.csv",
             "sub/c.csv",
             ".tud/x.csv",
