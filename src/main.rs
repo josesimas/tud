@@ -246,7 +246,19 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
         Cmd::Tui => return tui::run(&cwd),
         _ => {}
     }
-    let ws = Workspace::discover(&cwd)?;
+    let ws = match (Workspace::discover(&cwd), cmd) {
+        (Ok(ws), _) => ws,
+        // Loading files into a folder without a database starts one there.
+        (Err(_), Cmd::Load { paths, .. }) => {
+            eprintln!(
+                "tud: no database here or above; creating one in {}",
+                cwd.display()
+            );
+            init(&cwd, &describe_paths(&cwd, paths), None, None, None, None)?;
+            Workspace::discover(&cwd)?
+        }
+        (Err(e), _) => return Err(e),
+    };
     let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
     let app = App {
         ws,
@@ -1056,6 +1068,25 @@ impl App<'_> {
     }
 }
 
+/// A description for a database started by `load`: the names of what was loaded
+/// (`sales dumps`, or the current folder's name for `.`), which also names the database.
+fn describe_paths(cwd: &Path, paths: &[PathBuf]) -> String {
+    let names: Vec<String> = paths
+        .iter()
+        .filter_map(|p| {
+            let full = cwd.join(p);
+            let full = full.canonicalize().unwrap_or(full);
+            let name = if full.is_dir() {
+                full.file_name()
+            } else {
+                full.file_stem()
+            };
+            name.map(|n| n.to_string_lossy().replace(['_', '-', '.'], " "))
+        })
+        .collect();
+    names.join(", ")
+}
+
 /// Asks a yes/no question on the terminal; without one, the answer is no.
 fn confirm(question: &str) -> Result<bool> {
     use std::io::IsTerminal;
@@ -1251,6 +1282,20 @@ mod tests {
         );
         assert_eq!(split_output("Smith, Bob and Mary").1, None);
         assert_eq!(split_output("all employees").0, "all employees");
+    }
+
+    #[test]
+    fn a_database_started_by_load_is_named_after_what_was_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("q4_reports");
+        std::fs::create_dir_all(d.join("sales_dumps")).unwrap();
+        std::fs::write(d.join("staff-list.xlsx"), "").unwrap();
+        let paths = [
+            PathBuf::from("sales_dumps"),
+            PathBuf::from("staff-list.xlsx"),
+        ];
+        assert_eq!(describe_paths(&d, &paths), "sales dumps, staff list");
+        assert_eq!(describe_paths(&d, &[PathBuf::from(".")]), "q4 reports");
     }
 
     #[test]

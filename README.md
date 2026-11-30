@@ -78,7 +78,7 @@ tud:   loaded 1000000 rows into orders
 Organized 3 of 3 new file(s)
 ```
 
-Large files report their progress as they load. Files already loaded with the same content are skipped, so you can keep dropping files into the folder and run `tud load` again. `-r` includes subfolders.
+Large files report their progress as they load. Files already loaded with the same content are skipped, so you can keep dropping files into the folder and run `tud load` again. `-r` includes subfolders. If there is no database in the current folder (or above it), `load` creates one there first, named after what you load, so `tud load sales_dumps` is all it takes to start.
 
 ### Interactive use
 
