@@ -5,6 +5,7 @@ mod agent;
 mod cache;
 mod cli;
 mod config;
+mod excel;
 mod llm;
 mod logins;
 mod optimise;
@@ -427,9 +428,10 @@ impl App<'_> {
         let files: Vec<&String> = input.iter().filter(|a| Path::new(a).is_file()).collect();
         if !files.is_empty() && files.len() == input.len() {
             for f in files {
-                let content = std::fs::read(f).with_context(|| format!("reading {f}"))?;
-                self.store
-                    .insert_blob(f, f, mime_for(Path::new(f), &content), &content)?;
+                for item in read_input(Path::new(f))? {
+                    self.store
+                        .insert_blob(&item.source, &item.source, item.mime, &item.content)?;
+                }
             }
         } else {
             let text = input.join(" ");
@@ -442,9 +444,10 @@ impl App<'_> {
 
     /// Stores the files under `paths`, then organizes them `batch` at a time.
     fn load(&self, paths: &[PathBuf], recursive: bool, batch: usize) -> Result<()> {
+        let started = std::time::Instant::now();
         let files = collect_files(paths, recursive)?;
         if files.is_empty() {
-            bail!("no CSV, TSV or JSON files found");
+            bail!("no CSV, TSV, JSON or spreadsheet files found");
         }
         eprintln!("tud: found {} file(s)", files.len());
         let mut ids = Vec::new();
@@ -455,27 +458,39 @@ impl App<'_> {
             if size >= progress::LARGE {
                 eprintln!("tud: reading {source} ({})...", progress::size(size));
             }
-            let content = std::fs::read(f).with_context(|| format!("reading {source}"))?;
-            let mime = mime_for(f, &content);
-            if !LOADABLE.contains(&mime) {
-                eprintln!("tud: skipping {source}: it isn't CSV, TSV or JSON");
-                continue;
+            let items = read_input(f)?;
+            if excel::is_spreadsheet(f) {
+                eprintln!("tud: {source}: {} sheet(s) with data", items.len());
             }
-            match self.store.find_blob(&source, &content)? {
-                Some((_, status)) if status == "organized" => known += 1,
-                // Stored before but not organized (or it failed): try it again.
-                Some((id, _)) => {
-                    self.store.set_blob_status(id, "pending", None)?;
-                    ids.push(id);
+            for item in items {
+                if !LOADABLE.contains(&item.mime) {
+                    eprintln!("tud: skipping {}: it isn't CSV, TSV or JSON", item.source);
+                    continue;
                 }
-                None => ids.push(self.store.insert_blob(&source, &source, mime, &content)?),
+                match self.store.find_blob(&item.source, &item.content)? {
+                    Some((_, status)) if status == "organized" => known += 1,
+                    // Stored before but not organized (or it failed): try it again.
+                    Some((id, _)) => {
+                        self.store.set_blob_status(id, "pending", None)?;
+                        ids.push(id);
+                    }
+                    None => ids.push(self.store.insert_blob(
+                        &item.source,
+                        &item.source,
+                        item.mime,
+                        &item.content,
+                    )?),
+                }
             }
         }
         if known > 0 {
-            eprintln!("tud: {known} file(s) were already loaded; skipping them");
+            eprintln!("tud: {known} file(s) or sheet(s) were already loaded; skipping them");
         }
         if ids.is_empty() {
-            println!("Nothing new to load");
+            println!(
+                "Nothing new to load ({})",
+                progress::duration(started.elapsed())
+            );
             return Ok(());
         }
 
@@ -513,7 +528,11 @@ impl App<'_> {
             );
         }
         let done = ids.len() - left - failed.len();
-        println!("Organized {done} of {} new file(s)", ids.len());
+        println!(
+            "Organized {done} of {} new file(s) in {}",
+            ids.len(),
+            progress::duration(started.elapsed())
+        );
         if left > 0 {
             eprintln!(
                 "tud: {left} file(s) are still pending; `tud organize` tries again, `tud -v organize` shows each step"
@@ -964,12 +983,19 @@ impl App<'_> {
         match output {
             Some(path) => {
                 let format = self.cli.format.unwrap_or_else(|| Format::for_path(path));
-                let mut f = std::fs::File::create(path)
-                    .with_context(|| format!("creating {}", path.display()))?;
-                render::render(result, format, &mut f)?;
+                // Rendered first, so a failure doesn't leave half a file behind.
+                let mut buf = Vec::new();
+                render::render(result, format, &mut buf)?;
+                std::fs::write(path, buf).with_context(|| format!("writing {}", path.display()))?;
                 println!("Saved {} rows to {}", result.rows.len(), path.display());
             }
             None => {
+                if self.cli.format == Some(Format::Xlsx) {
+                    bail!(
+                        "an Excel workbook can't go to the terminal; end the request with \
+                         `, results.xlsx` or use -o results.xlsx"
+                    );
+                }
                 let mut out = std::io::stdout().lock();
                 render::render(result, self.cli.format.unwrap_or(Format::Table), &mut out)?;
                 out.flush()?;
@@ -1045,7 +1071,7 @@ fn confirm(question: &str) -> Result<bool> {
 
 /// Splits a trailing `, file.csv` off a request, as in `tud select 'all employees', staff.csv`.
 fn split_output(text: &str) -> (String, Option<PathBuf>) {
-    const EXTS: &[&str] = &[".csv", ".tsv", ".json", ".txt"];
+    const EXTS: &[&str] = &[".csv", ".tsv", ".json", ".txt", ".xlsx"];
     if let Some(idx) = text.rfind(',') {
         let tail = text[idx + 1..].trim();
         if !tail.is_empty()
@@ -1076,7 +1102,41 @@ const LOADABLE: &[&str] = &[
 ];
 
 /// Extensions `tud load` picks up from a folder (`.txt` only if it turns out delimited).
-const LOAD_EXTS: &[&str] = &["csv", "tsv", "tab", "txt", "json", "jsonl", "ndjson"];
+const LOAD_EXTS: &[&str] = &[
+    "csv", "tsv", "tab", "txt", "json", "jsonl", "ndjson", "xlsx", "xlsm", "xls", "xlsb", "ods",
+];
+
+/// Something to store as a blob: a file, or one sheet of a spreadsheet as CSV.
+struct Input {
+    source: String,
+    mime: &'static str,
+    content: Vec<u8>,
+}
+
+/// The blobs a file becomes: itself, or each sheet with data (`book.xlsx#Sheet1`) as CSV.
+fn read_input(path: &Path) -> Result<Vec<Input>> {
+    let source = path.display().to_string();
+    if excel::is_spreadsheet(path) {
+        let sheets = excel::sheets(path)?;
+        if sheets.is_empty() {
+            eprintln!("tud: {source} has no data in any sheet");
+        }
+        return Ok(sheets
+            .into_iter()
+            .map(|(sheet, csv)| Input {
+                source: format!("{source}#{sheet}"),
+                mime: "text/csv",
+                content: csv,
+            })
+            .collect());
+    }
+    let content = std::fs::read(path).with_context(|| format!("reading {source}"))?;
+    Ok(vec![Input {
+        source,
+        mime: mime_for(path, &content),
+        content,
+    }])
+}
 
 fn mime_for(path: &Path, content: &[u8]) -> &'static str {
     let ext = path

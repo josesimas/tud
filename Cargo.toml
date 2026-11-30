@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+calamine = "0.39"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 comfy-table = "8.0.1"
 csv = "1.4.0"
@@ -12,6 +13,7 @@ directories = "6.0.0"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 ratatui = "0.29"
 rusqlite = { version = "0.43.0", features = ["bundled", "session", "hooks", "serde_json"] }
+rust_xlsxwriter = "0.105"
 rustyline = { version = "17", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

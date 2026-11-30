@@ -1,4 +1,4 @@
-//! Turns query results into a terminal table, CSV or JSON.
+//! Turns query results into a terminal table, CSV, TSV, JSON or an Excel workbook.
 
 use std::io::Write;
 use std::path::Path;
@@ -15,6 +15,8 @@ pub enum Format {
     Csv,
     Tsv,
     Json,
+    /// An Excel workbook; only to a file.
+    Xlsx,
 }
 
 impl Format {
@@ -28,6 +30,7 @@ impl Format {
         {
             Some("json") => Format::Json,
             Some("tsv") => Format::Tsv,
+            Some("xlsx") => Format::Xlsx,
             _ => Format::Csv,
         }
     }
@@ -45,6 +48,7 @@ fn text(v: &Value) -> String {
 
 pub fn render(r: &QueryResult, format: Format, out: &mut dyn Write) -> Result<()> {
     match format {
+        Format::Xlsx => crate::excel::write_xlsx(r, out)?,
         Format::Table => {
             if r.rows.is_empty() {
                 writeln!(out, "(no rows)")?;
@@ -113,5 +117,6 @@ mod tests {
                 .contains("\"name\": \"Bob, Jr\"")
         );
         assert_eq!(Format::for_path(Path::new("a.JSON")), Format::Json);
+        assert_eq!(Format::for_path(Path::new("r.xlsx")), Format::Xlsx);
     }
 }
