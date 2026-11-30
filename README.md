@@ -46,6 +46,8 @@ $ tud insert employees.csv
 Inserted
 ```
 
+CSV, TSV, JSON, Excel/OpenDocument spreadsheets and PDFs are all accepted (see below). For a whole folder of files, use `tud load`.
+
 Select data to a file:
 
 ```console
@@ -55,6 +57,15 @@ Saved
 
 The extension picks the format: `.csv`, `.tsv`, `.json`, or `.xlsx` for an Excel workbook (a bold, frozen header row, numbers as numbers, dates as real dates and columns sized to fit).
 
+The examples above have a verb for every interaction but even that is optional. You can simple write what you want and TUD will strive to do the right thing. TUD also accepts SQL even if it is incorrect and it will tell you if it can't process it. The database is a Sqlite database that is created in place. It contains your data and metadata about the whole process.
+
+When you ask TUD to record something there is no table for yet (say, an order by an existing salesperson for an existing client), it creates the table, links it to the tables it refers to, and stores the record, rather than just describing what it would look like:
+
+```console
+$ tud 'record an order by Mary Gaugin for Acme of 3 widgets'
+Created the orders and order_lines tables and recorded order 1 for Acme (salesperson Mary Gaugin): 3 widgets at 4.50
+```
+
 ### Spreadsheets
 
 `insert` and `load` read Excel and OpenDocument spreadsheets (`.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`). Each sheet with data is stored as its own CSV, named like `sales.xlsx#Q1`, and organized like any other file. Dates become ISO dates, booleans 1/0, formulas their last calculated value, and empty rows and columns are dropped, as are title lines above the header row.
@@ -62,8 +73,6 @@ The extension picks the format: `.csv`, `.tsv`, `.json`, or `.xlsx` for an Excel
 ### PDFs
 
 `insert` and `load` also read PDFs: TUD extracts the text of each page (marked `--- page N of M ---`) and the model organizes it like any other text, for example an invoice into invoices and invoice lines. Tables in a PDF arrive as lines of values, so the model works out the columns. Scanned PDFs have no text to extract and are refused with a message; `load` skips them (and any damaged file) and carries on with the rest.
-
-The examples above have a verb for every interaction but even that is optional. You can simple write what you want and TUD will strive to do the right thing. TUD also accepts SQL even if it is incorrect and it will tell you if it can't process it. The database is a Sqlite database that is created in place. It contains your data and metadata about the whole process.
 
 ### Loading a folder
 
@@ -79,10 +88,10 @@ tud: loading dumps/orders.csv into orders (32.0 MB)...
 tud:   loading dumps/orders.csv into orders: 651,000 rows (64%), 1s
 tud:   loaded 1000000 rows into orders
 ...
-Organized 3 of 3 new file(s)
+Organized 3 of 3 new file(s) in 1m 12s
 ```
 
-Large files report their progress as they load. Files already loaded with the same content are skipped, so you can keep dropping files into the folder and run `tud load` again. `-r` includes subfolders. If there is no database in the current folder (or above it), `load` creates one there first, named after what you load, so `tud load sales_dumps` is all it takes to start.
+Large files report their progress as they load, and the last line says how long the whole load took. Files that can't be read (a scanned PDF, a damaged workbook) are reported and skipped. Files already loaded with the same content are skipped, so you can keep dropping files into the folder and run `tud load` again. `-r` includes subfolders. If there is no database in the current folder (or above it), `load` creates one there first, named after what you load, so `tud load sales_dumps` is all it takes to start.
 
 ### Interactive use
 
