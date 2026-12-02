@@ -164,6 +164,8 @@ Lines can also come from a file: `tud -i < steps.txt` runs them in order (blank 
 
 ### The HTTP API
 
+![A terminal session: tud serve starts the HTTP API; curl is refused without the token, then asks for the top sales reps in words, inserts a new lead as text, finds it again, and reads the history, all as JSON.](docs/demo-api.gif)
+
 ```console
 $ export TUD_TOKEN=some-long-secret
 $ tud serve
