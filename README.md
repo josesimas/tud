@@ -1,5 +1,7 @@
 # TUD - The Universal Database
 
+![A terminal session: tud creates a database, stores four employees given in words, lists them, records an order, answers a question about it, and deletes and restores an employee.](docs/demo.gif)
+
 TUD is to databases what an agentic harness is for code. You give it data, you ask for data, you delete data without worrying about how it is stored. As far as the user is concerned there is no schema or maybe there isn't even a database, but, somehow, the data is saved and retrieved. Like the old ORMSs promised, no SQL knowledge required.
 
 ## Commands
