@@ -215,6 +215,8 @@ Things to know:
 
 ### MCP, for agents
 
+![Two panes: above, Claude Code is asked which industries have the most accounts and then to save a note about a new contact; below, the tool calls it makes to tud over MCP (status, select, insert, history) and what comes back.](docs/demo-mcp.gif)
+
 The same commands are tools of an [MCP](https://modelcontextprotocol.io) server: `status`, `select`, `query`, `insert`, `load`, `delete`, `correct`, `organize`, `history` and `undo`. For an agent on the same machine, have it start `tud mcp`, for example in Claude Code:
 
 ```console
