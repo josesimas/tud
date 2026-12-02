@@ -51,19 +51,28 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(db) => format!(" tud · {} ", db.name),
         None => " tud · no database here ".into(),
     };
-    let tabs = Tabs::new(
-        TABS.iter()
-            .enumerate()
-            .map(|(i, t)| format!("{} {t}", i + 1)),
-    )
-    .select(app.tab)
-    .highlight_style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
-    .block(
-        Block::new()
-            .borders(Borders::BOTTOM)
-            .title(Line::from(place).right_aligned()),
+    let titles: Vec<String> = TABS
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{} {t}", i + 1))
+        .collect();
+    // Each tab is padded by a space either side, with a divider between tabs.
+    let tabs_width = titles.iter().map(|t| t.chars().count() + 3).sum::<usize>() as u16;
+    let tabs = Tabs::new(titles)
+        .select(app.tab)
+        .highlight_style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+    // The tabs and the database name share the one line above the rule. (A title on the block
+    // would take that line for itself and leave the tabs no room.)
+    let bar = Block::new().borders(Borders::BOTTOM);
+    let [tabs_area, place_area] =
+        Layout::horizontal([Constraint::Min(tabs_width), Constraint::Fill(1)])
+            .areas(bar.inner(top));
+    f.render_widget(bar, top);
+    f.render_widget(tabs, tabs_area);
+    f.render_widget(
+        Paragraph::new(Line::from(place).right_aligned()),
+        place_area,
     );
-    f.render_widget(tabs, top);
 
     match app.tab {
         OVERVIEW => overview(f, app, body),
@@ -615,6 +624,24 @@ mod tests {
                         render(&mut a, w, h);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tabs_are_on_the_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path(), true);
+        for width in [100, 50] {
+            let mut t = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            t.draw(|f| draw(f, &mut a)).unwrap();
+            let buffer = t.backend().buffer();
+            let first: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+            for (i, tab) in TABS.iter().enumerate() {
+                assert!(first.contains(&format!("{} {tab}", i + 1)), "{first}");
+            }
+            if width == 100 {
+                assert!(first.trim_end().ends_with("tud · Test-db"), "{first}");
             }
         }
     }
