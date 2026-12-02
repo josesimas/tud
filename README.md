@@ -118,6 +118,8 @@ Created the orders and order_lines tables and recorded order 1 for Acme (salespe
 
 ### Loading a folder
 
+![A terminal session: tud load reads a folder of 17 CSV files from a CRM, about 190,000 rows, into tables it designs and links, then questions about the data are answered in the tud shell.](docs/demo-load.gif)
+
 Drop CSV, tab-delimited (`.tsv`, `.tab`, or `.txt` that turns out to be tab- or comma-delimited), JSON, spreadsheet or PDF files into a folder and load them all at once. Unlike `insert`, `load` organizes them straight away, a few files per model run (`--batch`, default 8):
 
 ```console
