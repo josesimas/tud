@@ -91,7 +91,7 @@ flowchart TB
     opt --> ops
     tui & jcli --> ops
 
-    render["Output<br/>render.rs · progress.rs<br/>table · CSV · TSV · JSON"]
+    render["Output<br/>render.rs · progress.rs<br/>table · CSV · TSV · JSON · XML"]
     cmds --> render
 ```
 
@@ -110,7 +110,7 @@ flowchart TB
 | Models | `llm/` | One `Provider` trait with an Anthropic backend and an OpenAI-compatible one (OpenAI, Ollama, OpenCode, OpenRouter). Retries, and listing a provider's models. |
 | Settings | `config.rs`, `logins.rs` | The database's `.tud/config.toml` (which login, an own model, cache limits) and the person's logins in `~/.tud/logins.toml`, with keys in the OS keychain. |
 | Store | `store.rs` | The SQLite database. The guard (an authorizer) keeps the agent away from TUD's own tables. Each operation is one transaction recorded as a session changeset (and a snapshot when the schema changes), so any operation can be undone. Commits record which tables' rows changed, for the cache. |
-| Output | `render.rs`, `progress.rs` | Query results as a table, CSV, TSV or JSON; progress lines for large files. |
+| Output | `render.rs`, `progress.rs` | Query results as a table, CSV, TSV, JSON, XML or an Excel workbook; progress lines for large files. |
 
 ## A request's path
 

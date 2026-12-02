@@ -55,7 +55,47 @@ $ tud select 'all employees with surname Smith', smiths.csv
 Saved
 ```
 
-The extension picks the format: `.csv`, `.tsv`, `.json`, or `.xlsx` for an Excel workbook (a bold, frozen header row, numbers as numbers, dates as real dates and columns sized to fit).
+The extension picks the format: `.csv`, `.tsv`, `.json`, `.xml`, or `.xlsx` for an Excel workbook (a bold, frozen header row, numbers as numbers, dates as real dates and columns sized to fit).
+
+Results can also be printed as JSON or XML instead of a table, with `--json` and `--xml` (short for `--format json` and `--format xml`; `--format` also takes `csv` and `tsv`):
+
+```console
+$ tud --json select all employees
+[
+  {
+    "id": 1,
+    "name": "Bob Smith"
+  }
+]
+$ tud --xml select all employees
+<?xml version="1.0" encoding="UTF-8"?>
+<resultset xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <row>
+    <field name="id">1</field>
+    <field name="name">Bob Smith</field>
+  </row>
+</resultset>
+```
+
+The XML is laid out like `mysql --xml`: column names are attributes, so any name works, and an empty (NULL) value is `<field name="..." xsi:nil="true"/>`. Only the rows go to standard output; anything TUD has to say about them goes to standard error, so the output can be piped. A format given this way also overrides a file's extension.
+
+When a command answers in words instead of rows (`Inserted`, `Saved 2 rows to smiths.csv`, an answer from the model), `--json` and `--xml` give those replies as a `tud_message` list, one entry per reply:
+
+```console
+$ tud --json insert 'Bob Smith joined sales today'
+{
+  "tud_message": [
+    "Inserted"
+  ]
+}
+$ tud --xml delete employee Bob Smith
+<?xml version="1.0" encoding="UTF-8"?>
+<tud_message>
+  <message>Deleted employee Bob Smith</message>
+</tud_message>
+```
+
+So a script can tell the two apart: rows are a JSON array or a `<resultset>`, replies a `tud_message`. The listings (`history`, `cache`, `config`) and `optimise` still print as text.
 
 The examples above have a verb for every interaction but even that is optional. You can simple write what you want and TUD will strive to do the right thing. TUD also accepts SQL even if it is incorrect and it will tell you if it can't process it. The database is a Sqlite database that is created in place. It contains your data and metadata about the whole process.
 

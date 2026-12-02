@@ -56,6 +56,12 @@ struct Cli {
     /// Output format for query results.
     #[arg(long, global = true, value_enum)]
     format: Option<Format>,
+    /// Query results as JSON (short for --format json).
+    #[arg(long, global = true, conflicts_with_all = ["format", "xml"])]
+    json: bool,
+    /// Query results as XML (short for --format xml).
+    #[arg(long, global = true, conflicts_with = "format")]
+    xml: bool,
     /// Ask the model even if an earlier answer could be reused (the new answer replaces it).
     #[arg(long, global = true)]
     no_cache: bool,
@@ -193,6 +199,30 @@ enum PromptCmd {
     },
 }
 
+impl Cli {
+    /// The format asked for with --format, --json or --xml.
+    fn format(&self) -> Option<Format> {
+        match (self.json, self.xml) {
+            (true, _) => Some(Format::Json),
+            (_, true) => Some(Format::Xml),
+            _ => self.format,
+        }
+    }
+
+    /// The arguments for `tud cli`, which has a --json of its own: one given before its
+    /// subcommand (`tud cli --json status`) is taken as ours, so it is handed back.
+    fn cli_args(&self, args: &[String]) -> Vec<String> {
+        let taken = [(self.json, "--json"), (self.xml, "--xml")];
+        let mut out: Vec<String> = taken
+            .iter()
+            .filter(|(set, _)| *set)
+            .map(|(_, flag)| flag.to_string())
+            .collect();
+        out.extend(args.iter().cloned());
+        out
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let result = if cli.interpreter {
@@ -237,7 +267,7 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
             );
         }
         Cmd::Cli { args } => {
-            let code = cli::main(args);
+            let code = cli::main(&cli.cli_args(args));
             // At the prompt a failure is already reported (as JSON) and the session goes on.
             if !interactive {
                 std::process::exit(code);
@@ -266,75 +296,86 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
         store,
         cli: &cli,
         provider: Default::default(),
+        messages: Default::default(),
     };
-    match cmd {
-        Cmd::Init { .. } | Cmd::Cli { .. } | Cmd::Tui => unreachable!(),
-        Cmd::Insert { input } => app.insert(input),
-        Cmd::Load {
-            paths,
-            recursive,
-            batch,
-        } => app.load(paths, *recursive, *batch),
-        Cmd::Select { request } => app.command(Mode::Select, &request.join(" ")),
-        Cmd::Delete { request } => app.command(Mode::Delete, &request.join(" ")),
-        Cmd::Correct { request } => app.command(Mode::Correct, &request.join(" ")),
-        Cmd::Free(words) => app.command(Mode::Free, &words.join(" ")),
-        Cmd::Organize => {
-            if !app.organize(true)? {
-                println!("Nothing to organize");
+    let result = app.dispatch(cmd);
+    // Also after a failure: what was said before it still counts.
+    app.flush_messages()?;
+    result
+}
+
+impl App<'_> {
+    fn dispatch(&self, cmd: &Cmd) -> Result<()> {
+        let app = self;
+        match cmd {
+            Cmd::Init { .. } | Cmd::Cli { .. } | Cmd::Tui => unreachable!(),
+            Cmd::Insert { input } => app.insert(input),
+            Cmd::Load {
+                paths,
+                recursive,
+                batch,
+            } => app.load(paths, *recursive, *batch),
+            Cmd::Select { request } => app.command(Mode::Select, &request.join(" ")),
+            Cmd::Delete { request } => app.command(Mode::Delete, &request.join(" ")),
+            Cmd::Correct { request } => app.command(Mode::Correct, &request.join(" ")),
+            Cmd::Free(words) => app.command(Mode::Free, &words.join(" ")),
+            Cmd::Organize => {
+                if !app.organize(true)? {
+                    app.say("Nothing to organize");
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        Cmd::History { limit } => app.history(*limit),
-        Cmd::Undo { op_id, cascade } => {
-            println!("{}", capitalize(&app.store.undo(*op_id, *cascade)?));
-            Ok(())
-        }
-        Cmd::Optimise { yes, dry_run } => app.optimise(*yes, *dry_run),
-        Cmd::Cache { action } => app.cache_cmd(action.as_ref().unwrap_or(&CacheCmd::List)),
-        Cmd::Prompt {
-            action: PromptCmd::Show,
-        } => {
-            println!(
-                "{}",
-                agent::system_prompt(&app.store, &app.ws.system_override())?
-            );
-            Ok(())
-        }
-        Cmd::Prompt {
-            action: PromptCmd::Dump { force },
-        } => {
-            let path = app.ws.system_override();
-            if path.exists() && !force {
-                bail!(
-                    "{} already exists (use --force to overwrite)",
-                    path.display()
-                );
+            Cmd::History { limit } => app.history(*limit),
+            Cmd::Undo { op_id, cascade } => {
+                app.say(capitalize(&app.store.undo(*op_id, *cascade)?));
+                Ok(())
             }
-            std::fs::write(&path, agent::BASE_PROMPT)?;
-            println!(
-                "Wrote {}; TUD will use it instead of the built-in prompt",
-                path.display()
-            );
-            Ok(())
-        }
-        Cmd::Config => {
-            print!("{}", toml::to_string_pretty(&app.ws.config)?);
-            let active = app.active()?;
-            if let Some(login) = &active.login {
+            Cmd::Optimise { yes, dry_run } => app.optimise(*yes, *dry_run),
+            Cmd::Cache { action } => app.cache_cmd(action.as_ref().unwrap_or(&CacheCmd::List)),
+            Cmd::Prompt {
+                action: PromptCmd::Show,
+            } => {
                 println!(
-                    "
-# login {login} ({}):",
-                    active.source.key()
+                    "{}",
+                    agent::system_prompt(&app.store, &app.ws.system_override())?
                 );
-                print!("{}", toml::to_string_pretty(&active.llm)?);
+                Ok(())
             }
-            println!(
-                "# API key ({}): {}",
-                active.llm.api_key_env,
-                logins::key_source(&active.llm)
-            );
-            Ok(())
+            Cmd::Prompt {
+                action: PromptCmd::Dump { force },
+            } => {
+                let path = app.ws.system_override();
+                if path.exists() && !force {
+                    bail!(
+                        "{} already exists (use --force to overwrite)",
+                        path.display()
+                    );
+                }
+                std::fs::write(&path, agent::BASE_PROMPT)?;
+                app.say(format!(
+                    "Wrote {}; TUD will use it instead of the built-in prompt",
+                    path.display()
+                ));
+                Ok(())
+            }
+            Cmd::Config => {
+                print!("{}", toml::to_string_pretty(&app.ws.config)?);
+                let active = app.active()?;
+                if let Some(login) = &active.login {
+                    println!(
+                        "
+# login {login} ({}):",
+                        active.source.key()
+                    );
+                    print!("{}", toml::to_string_pretty(&active.llm)?);
+                }
+                println!(
+                    "# API key ({}): {}",
+                    active.llm.api_key_env,
+                    logins::key_source(&active.llm)
+                );
+                Ok(())
+            }
         }
     }
 }
@@ -392,9 +433,38 @@ struct App<'c> {
     cli: &'c Cli,
     /// Connected on first use, so commands the cache answers need no model or key.
     provider: std::cell::OnceCell<Box<dyn llm::Provider>>,
+    /// Plain replies held back for `flush_messages` when the output is JSON or XML.
+    messages: std::cell::RefCell<Vec<String>>,
 }
 
 impl App<'_> {
+    /// Whether standard output is a JSON or XML document rather than text.
+    fn structured(&self) -> bool {
+        matches!(self.cli.format(), Some(Format::Json | Format::Xml))
+    }
+
+    /// A plain reply ("Inserted", an answer in words). As JSON or XML the replies of a command
+    /// are collected and printed together as one `tud_message` list.
+    fn say(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        if self.structured() {
+            self.messages.borrow_mut().push(msg);
+        } else {
+            println!("{msg}");
+        }
+    }
+
+    /// Prints the collected replies as a `tud_message` document.
+    fn flush_messages(&self) -> Result<()> {
+        let messages = self.messages.take();
+        if let (false, Some(format)) = (messages.is_empty(), self.cli.format()) {
+            let mut out = std::io::stdout().lock();
+            render::messages(&messages, format, &mut out)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
     fn active(&self) -> Result<logins::Active> {
         logins::resolve(Some(&self.ws.config), &Logins::load()?)
     }
@@ -451,7 +521,7 @@ impl App<'_> {
             self.store
                 .insert_blob(&text, "command line", "text/plain", text.as_bytes())?;
         }
-        println!("Inserted");
+        self.say("Inserted");
         Ok(())
     }
 
@@ -507,10 +577,10 @@ impl App<'_> {
             eprintln!("tud: {known} file(s) or sheet(s) were already loaded; skipping them");
         }
         if ids.is_empty() {
-            println!(
+            self.say(format!(
                 "Nothing new to load ({})",
                 progress::duration(started.elapsed())
-            );
+            ));
             return Ok(());
         }
 
@@ -524,7 +594,7 @@ impl App<'_> {
             };
             eprintln!("tud: organizing {} file(s){what}...", chunk.len());
             match self.organize_run(Some(chunk.to_vec())) {
-                Ok(msg) => println!("{msg}"),
+                Ok(msg) => self.say(msg),
                 Err(e) => {
                     eprintln!("tud: {e:#}");
                     errors.push(e);
@@ -548,11 +618,11 @@ impl App<'_> {
             );
         }
         let done = ids.len() - left - failed.len();
-        println!(
+        self.say(format!(
             "Organized {done} of {} new file(s) in {}",
             ids.len(),
             progress::duration(started.elapsed())
-        );
+        ));
         if left > 0 {
             eprintln!(
                 "tud: {left} file(s) are still pending; `tud organize` tries again, `tud -v organize` shows each step"
@@ -573,7 +643,7 @@ impl App<'_> {
         eprintln!("tud: organizing {} pending insert(s)...", pending.len());
         let msg = self.organize_run(None)?;
         if report || self.cli.verbose {
-            println!("{msg}");
+            self.say(msg);
         }
         let left = self.store.pending_blobs()?.len();
         if left > 0 {
@@ -706,7 +776,7 @@ impl App<'_> {
                 self.explain(&op.statements(), None);
                 op.commit(msg)?;
                 self.usage(&agent);
-                println!("{msg}");
+                self.say(msg);
             }
             Outcome::Query { sql, message } => {
                 let result = self.store.query(sql, None)?;
@@ -754,7 +824,7 @@ impl App<'_> {
                 op.commit(&format!("(saved answer #{id}) {msg}"))?;
                 self.store.cache_used(id, op_id)?;
                 eprintln!("tud: answered from the cache (--no-cache asks the model)");
-                println!("{msg}");
+                self.say(msg);
             }
             Outcome::Query { sql, message } => {
                 let result = match self.store.query(&sql, None) {
@@ -981,11 +1051,11 @@ impl App<'_> {
             }
             CacheCmd::Clear { ids, pattern } => {
                 let n = cache::clear(&self.store, ids, pattern.as_deref())?;
-                println!("Forgot {n} cache {}", plural(n));
+                self.say(format!("Forgot {n} cache {}", plural(n)));
             }
             CacheCmd::Prune => {
                 let n = cache::prune(&self.store, self.cache(), &prompt_hash)?;
-                println!("Forgot {n} stale cache {}", plural(n));
+                self.say(format!("Forgot {n} stale cache {}", plural(n)));
             }
         }
         Ok(())
@@ -1002,22 +1072,30 @@ impl App<'_> {
         }
         match output {
             Some(path) => {
-                let format = self.cli.format.unwrap_or_else(|| Format::for_path(path));
+                let format = self.cli.format().unwrap_or_else(|| Format::for_path(path));
                 // Rendered first, so a failure doesn't leave half a file behind.
                 let mut buf = Vec::new();
                 render::render(result, format, &mut buf)?;
                 std::fs::write(path, buf).with_context(|| format!("writing {}", path.display()))?;
-                println!("Saved {} rows to {}", result.rows.len(), path.display());
+                self.say(format!(
+                    "Saved {} rows to {}",
+                    result.rows.len(),
+                    path.display()
+                ));
             }
             None => {
-                if self.cli.format == Some(Format::Xlsx) {
+                if self.cli.format() == Some(Format::Xlsx) {
                     bail!(
                         "an Excel workbook can't go to the terminal; end the request with \
                          `, results.xlsx` or use -o results.xlsx"
                     );
                 }
+                // The rows are the document; anything said on the way goes beside it.
+                for m in self.messages.take() {
+                    eprintln!("{m}");
+                }
                 let mut out = std::io::stdout().lock();
-                render::render(result, self.cli.format.unwrap_or(Format::Table), &mut out)?;
+                render::render(result, self.cli.format().unwrap_or(Format::Table), &mut out)?;
                 out.flush()?;
             }
         }
@@ -1110,7 +1188,7 @@ fn confirm(question: &str) -> Result<bool> {
 
 /// Splits a trailing `, file.csv` off a request, as in `tud select 'all employees', staff.csv`.
 fn split_output(text: &str) -> (String, Option<PathBuf>) {
-    const EXTS: &[&str] = &[".csv", ".tsv", ".json", ".txt", ".xlsx"];
+    const EXTS: &[&str] = &[".csv", ".tsv", ".json", ".xml", ".txt", ".xlsx"];
     if let Some(idx) = text.rfind(',') {
         let tail = text[idx + 1..].trim();
         if !tail.is_empty()
@@ -1306,6 +1384,35 @@ mod tests {
         );
         assert_eq!(split_output("Smith, Bob and Mary").1, None);
         assert_eq!(split_output("all employees").0, "all employees");
+    }
+
+    #[test]
+    fn format_flags() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["tud"], args].concat());
+        let format = |args: &[&str]| parse(args).ok().unwrap().format();
+        assert_eq!(format(&["--json", "select", "x"]), Some(Format::Json));
+        assert_eq!(format(&["select", "x", "--xml"]), Some(Format::Xml));
+        assert_eq!(
+            format(&["--format", "xml", "select", "x"]),
+            Some(Format::Xml)
+        );
+        assert_eq!(format(&["select", "x"]), None);
+        assert!(parse(&["--json", "--xml", "select", "x"]).is_err());
+        assert!(parse(&["--json", "--format", "csv", "select", "x"]).is_err());
+        // `tud cli` has a --json of its own, which must still reach it.
+        for args in [["cli", "--json", "status"], ["cli", "status", "--json"]] {
+            let cli = parse(&args).ok().unwrap();
+            let Some(Cmd::Cli { args: passed }) = &cli.cmd else {
+                panic!("not the cli command")
+            };
+            let passed = cli.cli_args(passed);
+            assert_eq!(
+                passed.iter().filter(|a| *a == "--json").count(),
+                1,
+                "{args:?}"
+            );
+            assert!(passed.iter().any(|a| a == "status"), "{args:?}");
+        }
     }
 
     #[test]
