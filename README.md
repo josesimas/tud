@@ -158,6 +158,29 @@ The prompt shows the database in use; `cd` moves to another folder (and so anoth
 
 Lines can also come from a file: `tud -i < steps.txt` runs them in order (blank lines and `#` comments are skipped) and stops at the first one that fails.
 
+## Setting up with the TUI
+
+![A terminal session: tud tui opens on an overview of the database with no model set up; a login is added on the Logins tab by choosing a provider and typing a key; the overview then shows the model, and the History, Cache and help screens follow.](docs/demo-tui.gif)
+
+TUD needs a model to organize and find your data, and `tud tui` is the quickest way to give it one. It is a full-screen interface for the setup and for looking at what TUD has done:
+
+1. Build `tud` (see [Building](#building)) and run `tud tui`, in any folder.
+2. Go to the **Logins** tab (`2`) and press `a`. Choose a provider, type or paste its API key (shown as dots; Ctrl-R reveals it) and press Enter. The model and the endpoint start with the provider's usual ones.
+3. That's it: the first login becomes the default, so every database uses it. Create one with `tud init 'what it is for'`, or point `tud load` at a folder of files.
+
+A login is a named provider, key and model. It is kept per user, with the key in the OS keychain, so it is set up once and not per database. With several logins, Enter on one makes the database in the current folder use it and `d` makes it the default.
+
+| Tab | Shows | Keys |
+|---|---|---|
+| `1` Overview | The database in this folder: its file, its tables with their row counts, inserts waiting to be organized, and the model in use and where it comes from. | |
+| `2` Logins | The logins, which one this database uses (●) and which is the default (★). | `a` add, `e` edit, `m` pick a model from the provider's list, Enter use here, `d` make default, `c` stop this database choosing its own, `x` remove |
+| `3` History | Every operation: when, what was asked and what came of it. | `u` undo the selected one, `U` undo a schema change and what followed |
+| `4` Cache | The answers and file layouts TUD reuses, what they depend on and whether they still hold. | `x` forget one, `X` forget all, `p` forget the stale ones, `o` switch the cache on or off |
+
+Everywhere, Tab or the arrow keys switch tabs, `r` reloads, `?` shows the keys and `q` leaves.
+
+The same can be done without the interface: set `ANTHROPIC_API_KEY` and nothing else is needed, or use `tud cli logins add` from a script. [Configuration](#configuration) has the details, other providers included.
+
 ## Running as a server
 
 `tud serve` serves the database in the current folder over HTTP, as a JSON API and as an MCP server; `tud mcp` is the MCP server alone, on standard input and output, for an agent on the same machine.
@@ -279,7 +302,7 @@ $ tud init --provider openrouter --model ~anthropic/claude-opus-latest 'my recip
 
 A login is a named provider, key and model, kept per user in `~/.tud/logins.toml` (`TUD_HOME` moves it). A database uses the login it picked, else its own `[llm]` table, else the default login, so one login serves every database. Keys are stored in the OS keychain (Windows Credential Manager, macOS Keychain, Secret Service on Linux) under the service `tud`; the file only notes that a login has one, and plain-text keys from older versions move there automatically. On a machine without a keychain, `TUD_NO_KEYCHAIN=1` keeps keys in the file instead. Keys never go into a database's `.tud` folder or any command's output.
 
-`tud tui` is for people: tabs for an overview of the database here, the logins (add, edit, pick a model from the provider's list, use here, make default, remove), the operation history (undo) and the cache (forget entries, prune stale ones, switch it off).
+`tud tui` is for people: see [Setting up with the TUI](#setting-up-with-the-tui).
 
 `tud cli` is for scripts and agents. It prints JSON when piped (`--json`/`--text` force either), errors are `{"error": ...}` on stderr, and the exit code is 0 ok, 1 failed, 2 bad usage or 3 no such item:
 

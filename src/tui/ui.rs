@@ -191,8 +191,10 @@ fn table<'a>(
         .header(
             Row::new(header.to_vec()).style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
         )
+        // White text: the columns shown in dark gray would vanish on the dark gray bar.
         .row_highlight_style(
             Style::new()
+                .fg(Color::White)
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         )
@@ -418,9 +420,11 @@ fn modal(f: &mut Frame, m: &Modal, area: Rect) {
         Modal::Help => {
             let lines: Vec<Line> = HELP.lines().map(Line::from).collect();
             let h = lines.len() as u16 + 2;
+            // As wide as its longest line: one that wrapped would push the last line out.
+            let w = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
             boxed(
                 f,
-                centered(area, 76, h),
+                centered(area, w, h),
                 "Help · any key closes",
                 ACCENT,
                 lines,
@@ -643,6 +647,44 @@ mod tests {
             if width == 100 {
                 assert!(first.trim_end().ends_with("tud · Test-db"), "{first}");
             }
+        }
+    }
+
+    #[test]
+    fn the_help_fits_in_its_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path(), true);
+        a.modal = Some(Modal::Help);
+        let screen = render(&mut a, 120, 40);
+        // The last line is there, and no line was cut in two to make room.
+        assert!(
+            screen.contains("Agents can do all of this with `tud cli`."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("undo a schema change and what followed"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_selected_row_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path(), true);
+        press(&mut a, KeyCode::Char('3'));
+        let mut t = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        t.draw(|f| draw(f, &mut a)).unwrap();
+        let buffer = t.backend().buffer();
+        let row = (0..12)
+            .find(|&y| (0..120).any(|x| buffer[(x, y)].symbol() == "▶"))
+            .expect("a selected row");
+        // The time and the result are dark gray elsewhere, which is also the bar's colour.
+        let text: String = (0..120).map(|x| buffer[(x, row)].symbol()).collect();
+        assert!(text.contains("insert"), "{text}");
+        for x in 0..120 {
+            let cell = &buffer[(x, row)];
+            let hidden = cell.bg == Color::DarkGray && cell.fg == Color::DarkGray;
+            assert!(!hidden, "column {x} of {text:?}");
         }
     }
 
