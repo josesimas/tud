@@ -154,6 +154,77 @@ The prompt shows the database in use; `cd` moves to another folder (and so anoth
 
 Lines can also come from a file: `tud -i < steps.txt` runs them in order (blank lines and `#` comments are skipped) and stops at the first one that fails.
 
+## Running as a server
+
+`tud serve` serves the database in the current folder over HTTP, as a JSON API and as an MCP server; `tud mcp` is the MCP server alone, on standard input and output, for an agent on the same machine.
+
+### The HTTP API
+
+```console
+$ export TUD_TOKEN=some-long-secret
+$ tud serve
+tud: serving database CRM-ERP-hrume at http://127.0.0.1:7883 (MCP at http://127.0.0.1:7883/mcp)
+```
+
+Each command is a path. It takes a JSON object and answers with one:
+
+```console
+$ curl -H "Authorization: Bearer $TUD_TOKEN" -d '{"request": "all employees with surname Smith"}' http://127.0.0.1:7883/select
+{
+  "columns": ["id", "name"],
+  "row_count": 2,
+  "rows": [
+    { "id": 1, "name": "Bob Smith" },
+    { "id": 4, "name": "Gary Smith" }
+  ]
+}
+$ curl -H "Authorization: Bearer $TUD_TOKEN" -d '{"text": "Mary Gaugin moved to sales"}' http://127.0.0.1:7883/insert
+{
+  "tud_message": ["Inserted"]
+}
+```
+
+| Path | Arguments | What it does |
+|---|---|---|
+| `GET /` | | The commands, with the JSON Schema of their arguments. |
+| `GET /status` | | The database, its tables and row counts, pending inserts and the model in use. |
+| `POST /select` | `request`, `limit`, `explain`, `no_cache` | Ask for data, in words or SQL. Also answers to `GET /select?request=...`. |
+| `POST /query` | the same | Anything, in words or SQL, including changes (a free-form request). |
+| `POST /insert` | `text`, or `name` with `content` or `content_base64` | Store text, or a file sent in the request. |
+| `POST /load` | `paths`, `recursive`, `batch` | Load files that are on the server and organize them now. |
+| `POST /delete`, `POST /correct` | `request` | As on the command line. |
+| `POST /organize` | | Organize pending inserts now. |
+| `GET /history` | `limit`, `after_id` | Recent operations. |
+| `POST /undo` | `id`, `cascade` | Revert an operation. |
+
+Rows come back as `columns` (their order), `rows` and `row_count`, with `truncated` when `limit` cut them short. Anything said in words is a `tud_message` list, and `explain` adds the SQL that ran as `sql`. A failure is `{"error": "..."}` with status 400 (a mistake in the request), 401 (no or wrong token), 403, 404 (no such command, operation or database) or 500 (the command failed).
+
+Things to know:
+
+- **The token.** Every request must carry it, since whoever has it can read, change and delete the data and spend on the model. Set it with `--token` or `TUD_TOKEN`; without either, one is made up for the run and shown at the start.
+- **This machine only, by default.** `--host 0.0.0.0` lets other machines connect, but there is no TLS, so put a proxy that has it in front. Requests from web pages on other sites are refused.
+- **One command at a time.** A request in words waits on the model for seconds, a `load` possibly for minutes, and the others queue behind it (`status` and `history` don't). The answer comes when the command is done, so give clients a generous timeout.
+- **Files.** A request never writes a file on the server (`select ..., staff.csv` gives the rows back like any other). `load` only reads inside the database's folder, or the one given with `--files`.
+- `--port` changes the port, `--dir` serves the database in another folder, and `tud -v serve` logs every step the agent takes.
+
+### MCP, for agents
+
+The same commands are tools of an [MCP](https://modelcontextprotocol.io) server: `status`, `select`, `query`, `insert`, `load`, `delete`, `correct`, `organize`, `history` and `undo`. For an agent on the same machine, have it start `tud mcp`, for example in Claude Code:
+
+```console
+$ claude mcp add tud -- tud mcp --dir /path/to/database/folder
+```
+
+or in a client that reads a JSON configuration:
+
+```json
+{ "mcpServers": { "tud": { "command": "tud", "args": ["mcp", "--dir", "/path/to/database/folder"] } } }
+```
+
+For an agent elsewhere, `tud serve` answers MCP at `/mcp` (streamable HTTP, with the same token as an `Authorization: Bearer` header).
+
+A query gives an agent at most 200 rows unless it asks for more with `limit`. Over standard input and output `load` can read any file the user can; over HTTP it is confined like the API.
+
 ## How it works
 
 TUD is a command line interface that stores the data in a generic blob record of a sqlite database. Then a separate process looks at the contents of each blob and builds tables from its contents. When the user asks for data TUD looks in the schema for it and returns a set (which can be empty). The user can further interrogate the set or absence thereof.

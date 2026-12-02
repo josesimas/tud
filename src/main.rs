@@ -8,11 +8,14 @@ mod config;
 mod excel;
 mod llm;
 mod logins;
+mod mcp;
 mod optimise;
 mod pdf;
 mod progress;
 mod render;
 mod repl;
+mod server;
+mod service;
 mod store;
 mod tui;
 
@@ -168,6 +171,32 @@ enum Cmd {
     },
     /// A full-screen interface for managing model logins, the model in use and history.
     Tui,
+    /// Serve the database here over HTTP: a JSON API, and MCP at /mcp.
+    ///
+    /// Every request needs the token (`Authorization: Bearer <token>`). Without --token or
+    /// TUD_TOKEN one is made up and shown when the server starts.
+    Serve {
+        /// The address to listen on. Anything but the default lets other machines connect.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = server::DEFAULT_PORT)]
+        port: u16,
+        /// The token clients must send.
+        #[arg(long, env = "TUD_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// The folder `load` may read files from (default: the database's folder).
+        #[arg(long)]
+        files: Option<PathBuf>,
+        /// The folder of the database to serve (default: the current one).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Run as an MCP server on standard input and output, for agents to use the database here.
+    Mcp {
+        /// The folder of the database to serve (default: the current one).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     #[command(external_subcommand)]
     Free(Vec<String>),
 }
@@ -275,6 +304,20 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
             return Ok(());
         }
         Cmd::Tui => return tui::run(&cwd),
+        Cmd::Serve {
+            host,
+            port,
+            token,
+            files,
+            dir,
+        } => {
+            let service = service::Service::at(dir.as_deref(), &cli)?;
+            return server::run(service, host, *port, token.clone(), files.clone());
+        }
+        Cmd::Mcp { dir } => {
+            let service = service::Service::at(dir.as_deref(), &cli)?;
+            return mcp::run_stdio(&service);
+        }
         _ => {}
     }
     let ws = match (Workspace::discover(&cwd), cmd) {
@@ -297,6 +340,8 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
         cli: &cli,
         provider: Default::default(),
         messages: Default::default(),
+        capture: None,
+        max_rows: None,
     };
     let result = app.dispatch(cmd);
     // Also after a failure: what was said before it still counts.
@@ -304,11 +349,45 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
     result
 }
 
+/// What a command gave back when its output was captured for a server rather than printed.
+#[derive(Default)]
+struct Reply {
+    rows: Option<store::QueryResult>,
+    messages: Vec<String>,
+    /// The SQL that ran, when it was asked for.
+    sql: Vec<String>,
+}
+
+/// Runs `work` against the database in (or above) `dir` for a server: nothing goes to standard
+/// output. What was said before a failure is kept, so both come back.
+fn capture(
+    dir: &Path,
+    cli: &Cli,
+    max_rows: Option<usize>,
+    work: impl FnOnce(&App) -> Result<()>,
+) -> Result<(Reply, Result<()>)> {
+    let ws = Workspace::discover(dir)?;
+    let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
+    let app = App {
+        ws,
+        store,
+        cli,
+        provider: Default::default(),
+        messages: Default::default(),
+        capture: Some(Default::default()),
+        max_rows,
+    };
+    let result = work(&app);
+    Ok((app.capture.unwrap_or_default().into_inner(), result))
+}
+
 impl App<'_> {
     fn dispatch(&self, cmd: &Cmd) -> Result<()> {
         let app = self;
         match cmd {
-            Cmd::Init { .. } | Cmd::Cli { .. } | Cmd::Tui => unreachable!(),
+            Cmd::Init { .. } | Cmd::Cli { .. } | Cmd::Tui | Cmd::Serve { .. } | Cmd::Mcp { .. } => {
+                unreachable!()
+            }
             Cmd::Insert { input } => app.insert(input),
             Cmd::Load {
                 paths,
@@ -435,6 +514,10 @@ struct App<'c> {
     provider: std::cell::OnceCell<Box<dyn llm::Provider>>,
     /// Plain replies held back for `flush_messages` when the output is JSON or XML.
     messages: std::cell::RefCell<Vec<String>>,
+    /// Set for a server: rows and replies are kept here and nothing is printed.
+    capture: Option<std::cell::RefCell<Reply>>,
+    /// The most rows a query gives back (servers only).
+    max_rows: Option<usize>,
 }
 
 impl App<'_> {
@@ -447,7 +530,9 @@ impl App<'_> {
     /// are collected and printed together as one `tud_message` list.
     fn say(&self, msg: impl Into<String>) {
         let msg = msg.into();
-        if self.structured() {
+        if let Some(c) = &self.capture {
+            c.borrow_mut().messages.push(msg);
+        } else if self.structured() {
             self.messages.borrow_mut().push(msg);
         } else {
             println!("{msg}");
@@ -715,8 +800,9 @@ impl App<'_> {
 
     fn command(&self, mode: Mode, text: &str) -> Result<()> {
         let (request, file) = match mode {
-            Mode::Select | Mode::Free => split_output(text),
-            _ => (text.to_string(), None),
+            // A server gives the rows back; it doesn't write files where it runs.
+            Mode::Select | Mode::Free if self.capture.is_none() => split_output(text),
+            _ => (text.trim().to_string(), None),
         };
         let output = self.cli.output.clone().or(file);
         let is_sql = looks_like_sql(&request);
@@ -725,7 +811,7 @@ impl App<'_> {
         if is_sql
             && matches!(mode, Mode::Select | Mode::Free)
             && (self.cli.no_organize || self.store.pending_blobs()?.is_empty())
-            && let Ok(result) = self.store.query(&request, None)
+            && let Ok(result) = self.store.query(&request, self.max_rows)
         {
             // Recorded like any query, so `tud optimise` knows the database gets it.
             let op = self.store.begin_op(mode.verb(), &request, false)?;
@@ -779,7 +865,7 @@ impl App<'_> {
                 self.say(msg);
             }
             Outcome::Query { sql, message } => {
-                let result = self.store.query(sql, None)?;
+                let result = self.store.query(sql, self.max_rows)?;
                 self.explain(&op.statements(), Some(sql));
                 op.commit(&format!("returned {} rows: {sql}", result.rows.len()))?;
                 self.usage(&agent);
@@ -827,7 +913,7 @@ impl App<'_> {
                 self.say(msg);
             }
             Outcome::Query { sql, message } => {
-                let result = match self.store.query(&sql, None) {
+                let result = match self.store.query(&sql, self.max_rows) {
                     Ok(r) => r,
                     Err(e) => {
                         op.rollback(&format!("saved answer #{id} failed: {e:#}"))?;
@@ -1067,6 +1153,12 @@ impl App<'_> {
         output: Option<&Path>,
         message: Option<&str>,
     ) -> Result<()> {
+        if let Some(c) = &self.capture {
+            let mut c = c.borrow_mut();
+            c.messages.extend(message.map(String::from));
+            c.rows = Some(result.clone());
+            return Ok(());
+        }
         if let Some(m) = message {
             eprintln!("{m}");
         }
@@ -1104,6 +1196,12 @@ impl App<'_> {
 
     fn explain(&self, statements: &[String], query: Option<&str>) {
         if !self.cli.explain {
+            return;
+        }
+        if let Some(c) = &self.capture {
+            let mut c = c.borrow_mut();
+            c.sql.extend(statements.iter().cloned());
+            c.sql.extend(query.map(String::from));
             return;
         }
         for s in statements {

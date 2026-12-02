@@ -319,7 +319,7 @@ fn active_json(active: &logins::Active) -> Value {
     })
 }
 
-fn status(ctx: &Ctx) -> Result<(Value, String)> {
+pub fn status(ctx: &Ctx) -> Result<(Value, String)> {
     let mut text = Vec::new();
     let database = match &ctx.ws {
         Some(ws) => {
@@ -438,7 +438,7 @@ fn model_cmd(ctx: &mut Ctx, model: Option<&str>) -> Result<(Value, String)> {
     Ok((active_json(&active), describe_active(&active)))
 }
 
-fn history(ctx: &Ctx, limit: usize, after_id: Option<i64>) -> Result<(Value, String)> {
+pub fn history(ctx: &Ctx, limit: usize, after_id: Option<i64>) -> Result<(Value, String)> {
     let ops: Vec<_> = ctx
         .store()?
         .list_ops(limit)?

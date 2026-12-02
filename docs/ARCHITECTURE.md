@@ -1,6 +1,6 @@
 # TUD architecture
 
-TUD is one executable. Four front ends drive the same command layer, which decides for each
+TUD is one executable. Six front ends drive the same command layer, which decides for each
 request whether it can be answered directly (plain SQL, the cache, a remembered file layout) or
 needs the agent. The agent talks to a model through a provider and works on the database only
 through its tools, inside an operation that the store can undo.
@@ -16,10 +16,15 @@ flowchart TB
         repl["Interpreter<br/><code>tud -i</code><br/>repl.rs"]
         tui["Full-screen UI<br/><code>tud tui</code><br/>tui/"]
         jcli["JSON commands<br/><code>tud cli …</code><br/>cli.rs"]
+        http["HTTP API<br/><code>tud serve</code><br/>server.rs"]
+        mcp["MCP server<br/><code>tud mcp</code> · <code>/mcp</code><br/>mcp.rs"]
     end
+    service["Service<br/>service.rs<br/>commands as JSON in, JSON out,<br/>one at a time"]
 
     person --> args & repl & tui
-    agentic --> jcli & args
+    agentic --> jcli & args & http & mcp
+    http --> mcp
+    http & mcp --> service
 
     subgraph core["Command layer (main.rs)"]
         direction LR
@@ -27,7 +32,7 @@ flowchart TB
         direct["Direct SQL<br/>(no model)"]
     end
 
-    args & repl --> cmds
+    args & repl & service --> cmds
     cmds --> direct
 
     subgraph reuse["Reuse"]
@@ -103,6 +108,9 @@ flowchart TB
 | Interpreter | `repl.rs` | `tud -i`: a prompt where each line is a command; also runs piped lines. |
 | JSON commands | `cli.rs` | `tud cli`: status, logins, model, providers, history, undo, cache. JSON when piped, JSON errors, exit codes 0/1/2/3. |
 | Full-screen UI | `tui/` | `tud tui`: Overview, Logins, History and Cache tabs (ratatui). Uses the same code as the commands, in-process. |
+| HTTP API | `server.rs` | `tud serve`: each command is a path that takes and returns JSON; MCP is at `/mcp`. Checks the token and the `Origin` of every request. Plain HTTP on a few threads (tiny_http). |
+| MCP server | `mcp.rs` | The commands as tools for agents, as JSON-RPC over standard input and output (`tud mcp`) or over HTTP. |
+| Service | `service.rs` | What both servers call: the commands by name with JSON arguments and their JSON Schemas. Runs them one at a time with their output captured instead of printed, confines `load` to a folder, and caps rows for agents. |
 | Command layer | `main.rs` (`App`) | Decides how to serve each request: direct SQL, the cache, remembered layouts, or the agent. Organizes pending inserts first, and records every command as an operation. |
 | Cache | `cache.rs` | Answers (the model's final SQL, rerun on each use) and file layouts (how a CSV header was loaded). Entries expire when the tables they read change shape, when rows they were worked out from change, when the instructions change, with age, or on `correct`. |
 | Optimiser | `optimise.rs` | Collects the common queries from the cache and history, asks the model for index ideas, tests each index against the queries' plans and timings, and offers only those that help. |
