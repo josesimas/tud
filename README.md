@@ -362,6 +362,8 @@ Every command runs in one transaction and is journaled as a SQLite session chang
 
 ## The cache
 
+![A terminal session: the same question is asked twice, taking 4.1 seconds the first time and 0.05 seconds when answered from the cache; tud cache lists the saved answers and what they depend on, and tud cache clear forgets one.](docs/demo-cache.gif)
+
 TUD remembers work the model did and reuses it while nothing it depended on has changed, so repeating a request costs no model call:
 
 - **Answers.** A repeated `select` (or a free-form question that changed nothing) reuses the SQL the model wrote. That SQL runs again every time, so new rows show up; the answer only has to be worked out again when the tables it reads change shape. If the model looked at rows to work out its answer (say, to find the newest customer), the answer also expires when those tables' rows change. Requests that differ only in spacing or a trailing `?` count as the same.
@@ -390,6 +392,8 @@ max_entries = 1000    # least recently used go first
 Agents can use `tud cli cache list|clear|prune` for the same in JSON. Changes made to the database file outside TUD aren't tracked; run `tud cache clear` after those.
 
 ## Optimising
+
+![A terminal session: tud optimise lists the queries that read a whole table or sort, asks the model for index ideas, tests six indexes against the queries with before and after timings and plans, keeps four and creates them.](docs/demo-optimise.gif)
 
 `tud optimise` (or `optimize`) looks for indexes that would make the queries this database actually gets faster:
 
