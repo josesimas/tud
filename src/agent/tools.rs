@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::types::Value;
 use serde_json::{Value as Json, json};
 
-use super::{Mode, Outcome};
+use super::{Mode, Outcome, plan};
 use crate::llm::ToolDef;
 use crate::progress::Progress;
 use crate::store::{Op, Store, value_to_json};
@@ -32,6 +32,18 @@ pub fn definitions(mode: Mode) -> Vec<ToolDef> {
     all()
         .into_iter()
         .filter(|t| match mode {
+            // No blobs, no undo and no notes: part of the request is untrusted, and nothing it
+            // leads to should outlive a refusal or reach later commands.
+            Mode::Prepare => matches!(
+                t.name,
+                "describe_schema"
+                    | "sql_query"
+                    | "sql_execute"
+                    | "update_catalog"
+                    | "return_plan"
+                    | "refuse_plan"
+            ),
+            _ if matches!(t.name, "return_plan" | "refuse_plan") => false,
             Mode::Select => READ_ONLY.contains(&t.name),
             Mode::Optimise => matches!(
                 t.name,
@@ -160,6 +172,38 @@ fn all() -> Vec<ToolDef> {
             }, "required": ["indexes"]}),
         },
         ToolDef {
+            name: "return_plan",
+            description: "Finish a prepare command with the plan for the endpoint. TUD checks it \
+                without running it: every step must be one statement that prepares against the \
+                schema and binds only the named parameters given. If it is rejected, fix it and \
+                call this again.",
+            schema: json!({"type": "object", "properties": {
+                "steps": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
+                    "name": {"type": "string", "description": "A short word, e.g. row; the output refers to it as $row."},
+                    "sql": {"type": "string", "description": "One statement with :named parameters."},
+                    "expect": {"type": "string", "enum": ["one", "optional", "many", "none"]}
+                }, "required": ["name", "sql", "expect"]}},
+                "input": {"type": "object", "description": "A JSON Schema for each part of the request that is used.", "properties": {
+                    "path": {"type": "object"},
+                    "query": {"type": "object"},
+                    "body": {"type": "object"}
+                }},
+                "output": {"type": "object", "properties": {
+                    "status": {"type": "integer"},
+                    "body": {"description": "The response body; the string $name stands for the result of step name."}
+                }, "required": ["status", "body"]}
+            }, "required": ["steps", "output"]}),
+        },
+        ToolDef {
+            name: "refuse_plan",
+            description: "Finish a prepare command without a plan. Any schema change it made is undone.",
+            schema: json!({"type": "object", "properties": {
+                "reason": {"type": "string", "enum": ["ambiguous", "duplicate", "unsupported"]},
+                "message": {"type": "string", "description": "Why, and what would settle it, in a sentence or two."},
+                "same_as": {"type": "string", "description": "The existing table that already holds what was asked for."}
+            }, "required": ["reason", "message"]}),
+        },
+        ToolDef {
             name: "reply",
             description: "Finish by telling the person what happened, in one or two plain sentences.",
             schema: json!({"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]}),
@@ -167,8 +211,16 @@ fn all() -> Vec<ToolDef> {
     ]
 }
 
-/// Runs tool `name`. `only` limits an organize pass to those blobs.
-pub fn call(op: &Op, mode: Mode, name: &str, input: &Json, only: Option<&[i64]>) -> Result<Step> {
+/// Runs tool `name`. `only` limits an organize pass to those blobs; `params` are the names a
+/// plan may bind.
+pub fn call(
+    op: &Op,
+    mode: Mode,
+    name: &str,
+    input: &Json,
+    only: Option<&[i64]>,
+    params: &[String],
+) -> Result<Step> {
     if !definitions(mode).iter().any(|t| t.name == name) {
         bail!("tool {name} is not available for this command");
     }
@@ -186,7 +238,11 @@ pub fn call(op: &Op, mode: Mode, name: &str, input: &Json, only: Option<&[i64]>)
             query_json(&r).to_string()
         }
         "sql_execute" => {
-            let r = op.execute(str_arg(input, "sql")?)?;
+            let sql = str_arg(input, "sql")?;
+            let r = match mode {
+                Mode::Prepare => op.execute_schema(sql)?,
+                _ => op.execute(sql)?,
+            };
             format!(
                 "ok, {} rows changed{}",
                 r.rows_changed,
@@ -272,6 +328,16 @@ pub fn call(op: &Op, mode: Mode, name: &str, input: &Json, only: Option<&[i64]>)
                 .filter(|m| !m.is_empty())
                 .map(String::from);
             return Ok(Step::Done(Outcome::Query { sql, message }));
+        }
+        "return_plan" => {
+            return Ok(Step::Done(Outcome::Plan(plan::check_plan(
+                store, input, params,
+            )?)));
+        }
+        "refuse_plan" => {
+            return Ok(Step::Done(Outcome::Refusal(plan::check_refusal(
+                store, input,
+            )?)));
         }
         "propose_optimisations" => {
             if !input["indexes"].is_array() {

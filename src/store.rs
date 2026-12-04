@@ -110,10 +110,24 @@ pub struct Store {
     ddl_seen: Arc<AtomicBool>,
     /// While set, the user tables that guarded statements read.
     reads: Reads,
+    /// While set, the user tables that guarded statements would write to.
+    writes: Reads,
     snapshot_dir: PathBuf,
 }
 
 type Reads = Arc<std::sync::Mutex<Option<BTreeSet<String>>>>;
+
+/// What preparing one statement of a plan showed about it. Nothing was run.
+#[derive(Debug, Clone)]
+pub struct StepInfo {
+    /// The user tables it reads and those it writes, as SQLite's authorizer saw them.
+    pub reads: BTreeSet<String>,
+    pub writes: BTreeSet<String>,
+    /// How many columns each row it returns has (0: it returns no rows).
+    pub columns: usize,
+    /// The parameters it binds, as written (`:title`, `?`, `@x`), without repeats.
+    pub params: Vec<String>,
+}
 
 /// A cache entry as stored; `cache.rs` decides whether it still holds.
 #[derive(Debug, Clone)]
@@ -197,8 +211,16 @@ impl Store {
         let guard = Arc::new(AtomicBool::new(false));
         let ddl_seen = Arc::new(AtomicBool::new(false));
         let reads: Reads = Arc::default();
-        let (g, d, r) = (guard.clone(), ddl_seen.clone(), reads.clone());
-        conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize(&g, &d, &r, ctx)))?;
+        let writes: Reads = Arc::default();
+        let (g, d, r, w) = (
+            guard.clone(),
+            ddl_seen.clone(),
+            reads.clone(),
+            writes.clone(),
+        );
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            authorize(&g, &d, &r, &w, ctx)
+        }))?;
         conn.execute_batch(SCHEMA)?;
         std::fs::create_dir_all(&snapshot_dir)?;
         Ok(Store {
@@ -206,6 +228,7 @@ impl Store {
             guard,
             ddl_seen,
             reads,
+            writes,
             snapshot_dir,
         })
     }
@@ -267,6 +290,50 @@ impl Store {
         let tables = std::mem::replace(&mut *self.reads.lock().unwrap(), outer).unwrap_or_default();
         prepared?;
         Ok(tables)
+    }
+
+    /// Checks one statement of a plan (`prepare`) without running it: it must be a single
+    /// statement that the guard allows against the schema as it is now, and not one that
+    /// changes the schema. The tables come from SQLite's authorizer, not from reading the SQL.
+    pub fn check_step(&self, sql: &str) -> Result<StepInfo> {
+        use rusqlite::fallible_iterator::FallibleIterator;
+        let outer_reads = self.reads.lock().unwrap().replace(BTreeSet::new());
+        let outer_writes = self.writes.lock().unwrap().replace(BTreeSet::new());
+        self.ddl_seen.store(false, Ordering::SeqCst);
+        let prepared = self.guarded(|| {
+            let mut batch = rusqlite::Batch::new(&self.conn, sql);
+            let Some(stmt) = batch.next()? else {
+                bail!("there is no SQL statement");
+            };
+            let mut params: Vec<String> = Vec::new();
+            for i in 1..=stmt.parameter_count() {
+                let name = stmt.parameter_name(i).unwrap_or("?").to_string();
+                if !params.contains(&name) {
+                    params.push(name);
+                }
+            }
+            let columns = stmt.column_count();
+            drop(stmt);
+            // Preparing what follows is how SQLite says whether anything does.
+            if batch.next()?.is_some() {
+                bail!("more than one statement; a step is exactly one");
+            }
+            Ok((columns, params))
+        });
+        let reads =
+            std::mem::replace(&mut *self.reads.lock().unwrap(), outer_reads).unwrap_or_default();
+        let writes =
+            std::mem::replace(&mut *self.writes.lock().unwrap(), outer_writes).unwrap_or_default();
+        let (columns, params) = prepared?;
+        if self.ddl_seen.load(Ordering::SeqCst) {
+            bail!("a step can't change the schema");
+        }
+        Ok(StepInfo {
+            reads,
+            writes,
+            columns,
+            params,
+        })
     }
 
     /// The version of each table's rows: the operation that last changed them (0: never).
@@ -739,6 +806,7 @@ impl Store {
             restored: Cell::new(false),
             rows_changed: Cell::new(0),
             statements: RefCell::new(Vec::new()),
+            ddl: RefCell::new(Vec::new()),
             done: Cell::new(false),
         })
     }
@@ -779,6 +847,8 @@ pub struct Op<'s> {
     restored: Cell<bool>,
     rows_changed: Cell<i64>,
     statements: RefCell<Vec<String>>,
+    /// Those of `statements` that changed the schema.
+    ddl: RefCell<Vec<String>>,
     done: Cell<bool>,
 }
 
@@ -801,12 +871,27 @@ impl<'s> Op<'s> {
         self.statements.borrow().clone()
     }
 
+    /// The SQL this operation ran that changed the schema, as it was given to `execute`.
+    pub fn ddl(&self) -> Vec<String> {
+        self.ddl.borrow().clone()
+    }
+
     pub fn query(&self, sql: &str, max_rows: Option<usize>) -> Result<QueryResult> {
         self.store.query(sql, max_rows)
     }
 
     /// Runs agent SQL (one or more statements) atomically under the guard.
     pub fn execute(&self, sql: &str) -> Result<ExecResult> {
+        self.run_sql(sql, false)
+    }
+
+    /// As `execute`, for SQL that may change tables but not rows: if it changes any row, none
+    /// of it takes effect.
+    pub fn execute_schema(&self, sql: &str) -> Result<ExecResult> {
+        self.run_sql(sql, true)
+    }
+
+    fn run_sql(&self, sql: &str, schema_only: bool) -> Result<ExecResult> {
         if !self.is_mutating() {
             bail!("this command is read-only; data cannot be changed here");
         }
@@ -821,6 +906,14 @@ impl<'s> Op<'s> {
                 if self.store.ddl_seen.load(Ordering::SeqCst) {
                     check_primary_keys(self.store)?;
                 }
+                let changed: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+                if schema_only && changed != before {
+                    bail!(
+                        "this command may create and alter tables but not change rows; {} rows \
+                         would have changed",
+                        changed - before
+                    );
+                }
                 Ok(())
             });
         if let Err(e) = result {
@@ -832,6 +925,7 @@ impl<'s> Op<'s> {
         let ddl = self.store.ddl_seen.load(Ordering::SeqCst);
         if ddl {
             self.had_ddl.set(true);
+            self.ddl.borrow_mut().push(sql.trim().to_string());
         }
         let rows_changed = after - before;
         self.rows_changed
@@ -1122,6 +1216,7 @@ fn authorize(
     guard: &AtomicBool,
     ddl_seen: &AtomicBool,
     reads: &Reads,
+    writes: &Reads,
     ctx: AuthContext<'_>,
 ) -> Authorization {
     use AuthAction::*;
@@ -1142,6 +1237,14 @@ fn authorize(
             if internal_write(table_name) =>
         {
             Authorization::Deny
+        }
+        Insert { table_name } | Delete { table_name } | Update { table_name, .. } => {
+            if !is_internal(table_name)
+                && let Some(set) = writes.lock().unwrap().as_mut()
+            {
+                set.insert(table_name.to_string());
+            }
+            Authorization::Allow
         }
         CreateTable { table_name }
         | DropTable { table_name }
@@ -1354,6 +1457,57 @@ mod tests {
             "sql_query is read-only"
         );
         op.commit("ok").unwrap();
+    }
+
+    #[test]
+    fn check_step_reports_tables_and_parameters_without_running() {
+        let (_d, s) = store();
+        seed(&s);
+        let op = s.begin_op("prepare", "x", true).unwrap();
+        op.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, employee_id INTEGER, body TEXT)")
+            .unwrap();
+        // The table made in this operation is there to prepare against.
+        let i = s
+            .check_step(
+                "INSERT INTO notes(employee_id, body)
+                 SELECT id, :body FROM employees WHERE name = :name AND :body <> ''
+                 RETURNING id, body",
+            )
+            .unwrap();
+        assert_eq!(i.params, [":body", ":name"]);
+        assert_eq!(i.columns, 2);
+        assert!(i.writes.contains("notes") && !i.writes.contains("employees"));
+        assert!(i.reads.contains("employees"));
+        let i = s.check_step("DELETE FROM employees WHERE id = ?").unwrap();
+        assert_eq!((i.params, i.columns), (vec!["?".to_string()], 0));
+        assert_eq!(i.writes.into_iter().collect::<Vec<_>>(), ["employees"]);
+        assert_eq!(names(&s).len(), 3, "nothing ran");
+
+        let err = |sql: &str| format!("{:#}", s.check_step(sql).unwrap_err());
+        assert!(err("SELECT 1; SELECT 2").contains("more than one"));
+        assert!(err("  -- nothing").contains("no SQL"));
+        assert!(err("SELECT nope FROM employees").contains("nope"));
+        assert!(err("CREATE TABLE t (id INTEGER PRIMARY KEY)").contains("schema"));
+        assert!(s.check_step("BEGIN").is_err());
+        assert!(s.check_step("COMMIT").is_err());
+        assert!(s.check_step("SAVEPOINT a").is_err());
+        assert!(s.check_step("DELETE FROM _tud_ops WHERE id = :id").is_err());
+        // Checking leaves the operation's own record of schema changes alone.
+        assert_eq!(op.ddl().len(), 1);
+
+        // Schema-only SQL can reshape tables but not touch rows.
+        assert!(op.execute_schema("DELETE FROM employees").is_err());
+        assert!(
+            op.execute_schema(
+                "ALTER TABLE employees ADD COLUMN x TEXT; UPDATE employees SET x = 1"
+            )
+            .is_err()
+        );
+        assert_eq!(op.ddl().len(), 1, "the ALTER was undone with the UPDATE");
+        op.execute_schema("ALTER TABLE employees ADD COLUMN team TEXT DEFAULT 'none'")
+            .unwrap();
+        assert_eq!(names(&s).len(), 3);
+        op.rollback("done").unwrap();
     }
 
     #[test]

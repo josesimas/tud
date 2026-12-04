@@ -225,6 +225,7 @@ $ curl -H "Authorization: Bearer $TUD_TOKEN" -d '{"text": "Mary Gaugin moved to 
 | `POST /organize` | | Organize pending inserts now. |
 | `GET /history` | `limit`, `after_id` | Recent operations. |
 | `POST /undo` | `id`, `cascade` | Revert an operation. |
+| `POST /prepare` | `route`, `sample`, `params`, `hints`, `policy`, `rules`, `related`, `extend` | For a backend built on this database: compile one HTTP endpoint into a plan (see below). |
 
 Rows come back as `columns` (their order), `rows` and `row_count`, with `truncated` when `limit` cut them short. Anything said in words is a `tud_message` list, and `explain` adds the SQL that ran as `sql`. A failure is `{"error": "..."}` with status 400 (a mistake in the request), 401 (no or wrong token), 403, 404 (no such command, operation or database) or 500 (the command failed).
 
@@ -236,11 +237,40 @@ Things to know:
 - **Files.** A request never writes a file on the server (`select ..., staff.csv` gives the rows back like any other). `load` only reads inside the database's folder, or the one given with `--files`.
 - `--port` changes the port, `--dir` serves the database in another folder, and `tud -v serve` logs every step the agent takes.
 
+### Preparing an endpoint, for a backend
+
+`prepare` is for a program that serves HTTP endpoints from this database and runs the SQL itself. It describes one endpoint; TUD creates or extends the tables it needs, in one operation, and gives back SQL with named parameters instead of rows:
+
+```console
+$ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7883/prepare -d '{
+    "route":  {"method": "POST", "path": "/todos"},
+    "sample": {"body": {"title": "buy milk"}},
+    "params": ["title", "done", "auth_user"],
+    "policy": {"entity": "todos", "owner_column": "owner_id"}
+  }'
+{
+  "outcome": "plan",
+  "steps": [{"name": "row", "expect": "one",
+             "sql": "INSERT INTO todos (title, done, owner_id) VALUES (:title, coalesce(:done, 0), :auth_user) RETURNING id, title, done, created_at"}],
+  "input":  {"body": {"type": "object", "required": ["title"], "properties": {...}, "additionalProperties": false}},
+  "output": {"status": 201, "body": "$row"},
+  "tables": {"reads": [], "writes": ["todos"]},
+  "op_id": 14,
+  "ddl": ["CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, ...)"]
+}
+```
+
+- `route`, `sample` and `hints` (`intent`, a sentence; `returns`, a JSON Schema of the response) come from a client's request and are shown to the model as quoted data, never as instructions. `policy`, `rules`, `related` (plans for nearby routes) and `extend` (the plan being extended, which then only grows) are the backend's own.
+- Each step is one statement that binds only names from `params`. TUD checks that against the schema without running anything, and sends a plan that fails back to the model to fix. `tables` comes from SQLite, not from the model; a table that is written is listed under `writes` only. In `output.body`, `$row` stands for the result of the step named `row`.
+- While preparing, the model can create and alter tables but not change rows. The sample is never stored.
+- Instead of a plan the answer can be `{"outcome": "refuse", "reason": "ambiguous" | "duplicate" | "unsupported", "message": ..., "same_as": ...}`, where `same_as` names the existing table that already holds what was asked for. A refusal, like a failure, leaves the schema as it was.
+- `op_id` is the operation in `history`; `undo` with `cascade` reverts its schema change. Plans are not kept in TUD's cache: the caller keeps them.
+
 ### MCP, for agents
 
 ![Two panes: above, Claude Code is asked which industries have the most accounts and then to save a note about a new contact; below, the tool calls it makes to tud over MCP (status, select, insert, history) and what comes back.](docs/demo-mcp.gif)
 
-The same commands are tools of an [MCP](https://modelcontextprotocol.io) server: `status`, `select`, `query`, `insert`, `load`, `delete`, `correct`, `organize`, `history` and `undo`. For an agent on the same machine, have it start `tud mcp`, for example in Claude Code:
+The same commands are tools of an [MCP](https://modelcontextprotocol.io) server: `status`, `select`, `query`, `insert`, `load`, `delete`, `correct`, `organize`, `history`, `undo` and `prepare`. For an agent on the same machine, have it start `tud mcp`, for example in Claude Code:
 
 ```console
 $ claude mcp add tud -- tud mcp --dir /path/to/database/folder

@@ -1,6 +1,8 @@
 //! The agentic loop: sends the request plus tools to the model, runs the tool calls against
-//! the current operation, and stops at `reply` or `return_query`.
+//! the current operation, and stops at `reply` or `return_query` (for `prepare`, at
+//! `return_plan` or `refuse_plan`).
 
+mod plan;
 mod tools;
 
 use std::cell::{Cell, RefCell};
@@ -10,6 +12,8 @@ use anyhow::{Result, bail};
 
 use crate::llm::{Block, Message, Provider, Role, StopReason, Usage};
 use crate::store::{Op, Store};
+
+pub use plan::{check_plan, is_name};
 
 /// Loads a structured blob into a table, as the `bulk_load` tool does.
 pub fn bulk_load(op: &Op, input: &serde_json::Value) -> Result<String> {
@@ -25,6 +29,8 @@ pub struct Call {
 }
 
 pub const BASE_PROMPT: &str = include_str!("../../prompts/system.md");
+/// What `prepare` adds to it, sent with the request.
+const PREPARE_PROMPT: &str = include_str!("../../prompts/prepare.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -34,6 +40,9 @@ pub enum Mode {
     Correct,
     Free,
     Optimise,
+    /// Compile one HTTP endpoint into a plan: SQL with named parameters for another program to
+    /// run. The request is the brief as `prepare.rs` lays it out.
+    Prepare,
 }
 
 impl Mode {
@@ -45,6 +54,7 @@ impl Mode {
             Mode::Correct => "correct",
             Mode::Free => "free",
             Mode::Optimise => "optimise",
+            Mode::Prepare => "prepare",
         }
     }
 
@@ -83,6 +93,7 @@ impl Mode {
                  clearly help; those are shown to the person as ideas and never created \
                  automatically. Finish with propose_optimisations, or reply if nothing would help."
             }
+            Mode::Prepare => PREPARE_PROMPT,
         }
     }
 }
@@ -96,6 +107,10 @@ pub enum Outcome {
     },
     /// What `propose_optimisations` was called with.
     Proposals(serde_json::Value),
+    /// A checked plan from `return_plan`: `steps`, `input`, `output` and `tables`.
+    Plan(serde_json::Value),
+    /// What `refuse_plan` said: `reason`, `message` and perhaps `same_as`.
+    Refusal(serde_json::Value),
 }
 
 pub struct Agent<'a> {
@@ -106,6 +121,8 @@ pub struct Agent<'a> {
     usage: Cell<Usage>,
     /// Organize only these blobs, not every pending one.
     only: Option<Vec<i64>>,
+    /// The names a plan's SQL may bind (`prepare`).
+    params: Vec<String>,
     trace: RefCell<Vec<Call>>,
 }
 
@@ -118,6 +135,7 @@ impl<'a> Agent<'a> {
             verbose,
             usage: Cell::new(Usage::default()),
             only: None,
+            params: Vec::new(),
             trace: RefCell::new(Vec::new()),
         }
     }
@@ -130,6 +148,12 @@ impl<'a> Agent<'a> {
     /// Limits an organize pass to these blobs.
     pub fn only(mut self, blobs: Vec<i64>) -> Self {
         self.only = Some(blobs);
+        self
+    }
+
+    /// The names the SQL of a plan may bind. Without this a plan can bind none.
+    pub fn params(mut self, names: Vec<String>) -> Self {
+        self.params = names;
         self
     }
 
@@ -193,7 +217,8 @@ impl<'a> Agent<'a> {
                 if self.verbose {
                     eprintln!("tud> {name} {}", abbreviate(&input.to_string(), 400));
                 }
-                let (content, is_error) = match tools::call(op, mode, &name, &input, only) {
+                let called = tools::call(op, mode, &name, &input, only, &self.params);
+                let (content, is_error) = match called {
                     Ok(tools::Step::Continue(s)) => (s, false),
                     Ok(tools::Step::Done(o)) => {
                         outcome.get_or_insert(o);
@@ -298,7 +323,10 @@ fn first_message(
     only: Option<&[i64]>,
 ) -> Result<String> {
     let mut m = format!("<command>{}</command>\n", mode.verb());
-    if !request.is_empty() {
+    if mode == Mode::Prepare {
+        // Already laid out in tags of its own.
+        m.push_str(request);
+    } else if !request.is_empty() {
         let kind = if is_sql { " kind=\"sql\"" } else { "" };
         m.push_str(&format!("<request{kind}>{request}</request>\n"));
     }
@@ -439,6 +467,39 @@ mod tests {
             names,
             ["Text(\"Mary\")", "Text(\"George\")", "Text(\"Gary\")"]
         );
+    }
+
+    #[test]
+    fn plan_tools_are_offered_to_prepare_alone() {
+        let names = |mode| -> Vec<&str> {
+            tools::definitions(mode)
+                .into_iter()
+                .map(|t| t.name)
+                .collect()
+        };
+        let prepare = names(Mode::Prepare);
+        assert!(prepare.contains(&"return_plan") && prepare.contains(&"refuse_plan"));
+        assert!(prepare.contains(&"sql_execute") && prepare.contains(&"describe_schema"));
+        for absent in [
+            "return_query",
+            "reply",
+            "undo_operation",
+            "bulk_load",
+            "save_note",
+        ] {
+            assert!(!prepare.contains(&absent), "{absent}");
+        }
+        for mode in [
+            Mode::Organize,
+            Mode::Select,
+            Mode::Delete,
+            Mode::Correct,
+            Mode::Free,
+            Mode::Optimise,
+        ] {
+            let offered = names(mode);
+            assert!(!offered.contains(&"return_plan") && !offered.contains(&"refuse_plan"));
+        }
     }
 
     #[test]

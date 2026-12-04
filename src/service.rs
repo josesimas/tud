@@ -13,7 +13,7 @@ use crate::agent::Mode;
 use crate::config::Workspace;
 use crate::logins::Logins;
 use crate::store::value_to_json;
-use crate::{App, Cli, Reply, cli, excel, pdf};
+use crate::{App, Cli, Reply, cli, excel, pdf, prepare};
 
 /// The database in one folder, and the options every command runs with.
 pub struct Service {
@@ -30,6 +30,9 @@ pub struct Service {
     lock: Mutex<()>,
     /// Where the logins are, when not in the user's home (tests).
     logins_file: Option<PathBuf>,
+    /// A scripted model for the next command that needs one.
+    #[cfg(test)]
+    model: Mutex<Option<Box<dyn crate::llm::Provider + Send>>>,
 }
 
 /// What depends on who is asking rather than on the command.
@@ -260,6 +263,22 @@ pub const TOOLS: &[Tool] = &[
             })
         },
     },
+    Tool {
+        name: "prepare",
+        description: "For a backend that serves HTTP endpoints from this database: compile one \
+                      endpoint into a plan. TUD creates or extends the tables the endpoint needs \
+                      (one operation, which `undo` can revert) and returns SQL `steps` that bind \
+                      the named parameters in `params` (`:title`, `:auth_user`), the `input` \
+                      schemas, the `output` mapping and the `tables` the steps read and write. \
+                      The steps are checked against the schema but never run here: the caller \
+                      runs them itself with real values. The answer is `outcome: plan`, or \
+                      `outcome: refuse` with a `reason` (ambiguous, duplicate, unsupported), in \
+                      which case nothing was changed.",
+        read_only: false,
+        // Its agent can alter tables, and so drop a column.
+        destructive: true,
+        schema: prepare::schema,
+    },
 ];
 
 pub fn tool(name: &str) -> Option<&'static Tool> {
@@ -349,6 +368,8 @@ impl Service {
             no_organize: cli.no_organize,
             lock: Mutex::new(()),
             logins_file: None,
+            #[cfg(test)]
+            model: Mutex::new(None),
         })
     }
 
@@ -381,6 +402,7 @@ impl Service {
             "query" => self.ask(Mode::Free, args, caller),
             "delete" => self.ask(Mode::Delete, args, caller),
             "correct" => self.ask(Mode::Correct, args, caller),
+            "prepare" => self.prepare(parse(args)?),
             "insert" => self.insert(parse(args)?),
             "load" => self.load(parse(args)?, caller),
             "organize" => {
@@ -477,6 +499,21 @@ impl Service {
         self.run(&self.cli(a.explain, a.no_cache), max_rows, |app| {
             app.command(mode, &a.request)
         })
+    }
+
+    fn prepare(&self, mut brief: prepare::Brief) -> Result<Value, Failure> {
+        brief.validate().map_err(Failure::bad)?;
+        // The plan is the whole answer, as it is: no rows, nothing said beside it.
+        let plan = std::cell::Cell::new(None);
+        self.run(&self.cli(false, false), None, |app| {
+            #[cfg(test)]
+            if let Some(model) = self.model.lock().unwrap().take() {
+                let _ = app.provider.set(model);
+            }
+            plan.set(Some(app.prepare(&brief)?));
+            Ok(())
+        })?;
+        Ok(plan.into_inner().unwrap_or_default())
     }
 
     fn insert(&self, a: Insert) -> Result<Value, Failure> {
@@ -693,6 +730,7 @@ pub mod tests {
             no_organize: true,
             lock: Mutex::new(()),
             logins_file: Some(dir.join("home/logins.toml")),
+            model: Mutex::new(None),
         }
     }
 
@@ -783,6 +821,91 @@ pub mod tests {
         let v = call(&s, "undo", json!({"id": 1, "cascade": true})).unwrap();
         assert_eq!(v["undone"], 1);
         assert!(v["tud_message"][0].is_string());
+    }
+
+    #[test]
+    fn prepare_takes_a_brief_and_gives_back_a_plan() {
+        use crate::llm::mock::Scripted;
+        use crate::prepare::tests::{post_todos, todos_script};
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(dir.path());
+        assert!(!tool("prepare").unwrap().read_only);
+        *s.model.lock().unwrap() = Some(Box::new(Scripted::new(todos_script())));
+        let v = call(&s, "prepare", post_todos()).unwrap();
+        assert_eq!(v["outcome"], "plan");
+        assert_eq!(v["steps"][0]["name"], "row");
+        assert_eq!(v["steps"][0]["expect"], "one");
+        let sql = v["steps"][0]["sql"].as_str().unwrap();
+        assert!(sql.contains(":title") && sql.contains(":auth_user") && !sql.contains("milk"));
+        assert_eq!(v["input"]["body"]["type"], "object");
+        assert_eq!(v["output"], json!({"status": 201, "body": "$row"}));
+        assert_eq!(v["tables"], json!({"reads": [], "writes": ["todos"]}));
+        assert!(
+            v["ddl"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("CREATE TABLE todos")
+        );
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "ddl", "input", "op_id", "outcome", "output", "steps", "tables"
+            ]
+        );
+
+        // It is in the history under its route, the table is there, and nothing was cached.
+        let history = call(&s, "history", json!({"limit": 1})).unwrap();
+        assert_eq!(history["operations"][0]["id"], v["op_id"]);
+        assert_eq!(history["operations"][0]["input"], "POST /todos");
+        let rows = call(
+            &s,
+            "select",
+            json!({"request": "select count(*) as n from todos"}),
+        );
+        assert_eq!(rows.unwrap()["rows"][0]["n"], 0);
+        let cached = call(
+            &s,
+            "select",
+            json!({"request": "select count(*) as n from _tud_cache"}),
+        );
+        assert_eq!(cached.unwrap()["rows"][0]["n"], 0);
+
+        // A refusal is an answer too, and undoes what the model did on the way to it.
+        *s.model.lock().unwrap() = Some(Box::new(Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({"sql": "CREATE TABLE humans (id INTEGER PRIMARY KEY AUTOINCREMENT)"}),
+            )],
+            vec![(
+                "refuse_plan",
+                json!({"reason": "duplicate", "message": "Humans are people.", "same_as": "people"}),
+            )],
+        ])));
+        let brief = json!({"route": {"method": "GET", "path": "/humans"}, "params": []});
+        let v = call(&s, "prepare", brief).unwrap();
+        assert_eq!(
+            v,
+            json!({"outcome": "refuse", "reason": "duplicate", "message": "Humans are people.", "same_as": "people"})
+        );
+        let status = call(&s, "status", Value::Null).unwrap();
+        let tables: Vec<&str> = status["database"]["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tables, ["people", "todos"]);
+
+        // A brief that is wrong is refused before any model is asked.
+        let bad = |v: Value| call(&s, "prepare", v).unwrap_err();
+        assert_eq!(bad(json!({})).status, 400);
+        let typo = bad(json!({"route": {"method": "GET", "path": "/x"}, "params": [], "hint": {}}));
+        assert!(typo.message().contains("hint"), "{}", typo.message());
+        let v = json!({"route": {"method": "GET", "path": "/x"}, "params": ["no good"]});
+        assert_eq!(bad(v).status, 400);
     }
 
     #[test]

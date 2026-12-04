@@ -11,6 +11,7 @@ mod logins;
 mod mcp;
 mod optimise;
 mod pdf;
+mod prepare;
 mod progress;
 mod render;
 mod repl;
@@ -563,6 +564,11 @@ impl App<'_> {
     }
 
     fn agent(&self) -> Result<Agent<'_>> {
+        // A test that put a scripted model here has no login to take the settings from.
+        #[cfg(test)]
+        if self.provider.get().is_some() {
+            return Ok(Agent::new(self.provider()?, self.system()?, 20, false));
+        }
         Ok(Agent::new(
             self.provider()?,
             self.system()?,
@@ -767,7 +773,9 @@ impl App<'_> {
                 let msg = match outcome {
                     Outcome::Reply(m) => m,
                     Outcome::Query { message, .. } => message.unwrap_or_else(|| "organized".into()),
-                    Outcome::Proposals(_) => "organized".into(),
+                    Outcome::Proposals(_) | Outcome::Plan(_) | Outcome::Refusal(_) => {
+                        "organized".into()
+                    }
                 };
                 self.explain(&op.statements(), None);
                 let op_id = op.id;
@@ -875,6 +883,10 @@ impl App<'_> {
             Outcome::Proposals(_) => {
                 bail!("the model sent optimisation ideas instead of an answer")
             }
+            // And only `prepare` these.
+            Outcome::Plan(_) | Outcome::Refusal(_) => {
+                bail!("the model sent a plan instead of an answer")
+            }
         }
         if reusable {
             cache::remember_answer(
@@ -892,6 +904,17 @@ impl App<'_> {
         Ok(())
     }
 
+    /// Compiles an endpoint into a plan (see `prepare.rs`). Pending inserts are left alone:
+    /// organizing them is an operation of its own, which undoing this one wouldn't revert. A
+    /// plan is never saved in the cache; whoever asked keeps it.
+    fn prepare(&self, brief: &prepare::Brief) -> Result<serde_json::Value> {
+        let agent = self.agent()?.params(brief.params().to_vec());
+        let done = prepare::run(&self.store, &agent, brief)?;
+        self.explain(&done.statements, None);
+        self.usage(&agent);
+        Ok(done.body)
+    }
+
     /// Gives a remembered answer, recorded as an operation like any other. Returns false (and
     /// forgets the entry) if it no longer runs.
     fn answer_from_cache(
@@ -905,7 +928,7 @@ impl App<'_> {
         let op = self.store.begin_op(mode.verb(), request, false)?;
         let op_id = op.id;
         match outcome {
-            Outcome::Proposals(_) => return Ok(false),
+            Outcome::Proposals(_) | Outcome::Plan(_) | Outcome::Refusal(_) => return Ok(false),
             Outcome::Reply(msg) => {
                 op.commit(&format!("(saved answer #{id}) {msg}"))?;
                 self.store.cache_used(id, op_id)?;
@@ -981,7 +1004,7 @@ impl App<'_> {
                 println!("{m}");
                 return Ok(());
             }
-            Outcome::Query { .. } => {
+            Outcome::Query { .. } | Outcome::Plan(_) | Outcome::Refusal(_) => {
                 op.commit("no suggestions")?;
                 println!("No suggestions");
                 return Ok(());
