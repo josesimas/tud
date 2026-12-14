@@ -501,6 +501,22 @@ impl Service {
         Ok(json!({ "database": { "name": name, "description": description } }))
     }
 
+    /// Waits up to `bound` for the command running on this database, if one is, and holds
+    /// the next one back while the guard lives. None if it is still running at the bound.
+    /// (`status` and `history` don't take turns, so they aren't waited for; they take
+    /// milliseconds.)
+    pub fn wait_idle(&self, bound: std::time::Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let until = std::time::Instant::now() + bound;
+        loop {
+            match self.lock.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(_) if std::time::Instant::now() >= until => return None,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }

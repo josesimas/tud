@@ -34,6 +34,9 @@ const WORKERS: usize = 4;
 /// With `--root`, each request has a thread of its own, up to this many at once.
 const MAX_REQUESTS: usize = 256;
 
+/// How long `close` waits for a command running on the database to finish.
+const CLOSE_WAIT: Duration = Duration::from_secs(30);
+
 /// What a client is told to wait, in seconds, when the server is too busy.
 const RETRY_AFTER: &str = "10";
 
@@ -486,6 +489,37 @@ impl Pool {
         Ok(service.clone())
     }
 
+    /// Lets go of the database in `folder` once the command running on it, if any, is done,
+    /// so nothing of TUD's has its files open. A service holds no SQLite connection between
+    /// commands (each command opens its own and closes it when it ends), so this waits for
+    /// the running one and forgets the service. A request after this opens it again.
+    fn close(&self, folder: &str, wait: Duration) -> Answer {
+        let Some(service) = self.lock().get(folder).map(|(s, _)| s.clone()) else {
+            return Answer::json(200, json!({ "closed": true }));
+        };
+        let Some(_idle) = service.wait_idle(wait) else {
+            return Answer::json(
+                503,
+                json!({
+                    "closed": false,
+                    "error": format!(
+                        "a command is still running on {folder} after {}s; it keeps the                          database open until it ends. Try again",
+                        wait.as_secs()
+                    ),
+                }),
+            )
+            .with("Retry-After", RETRY_AFTER);
+        };
+        let mut open = self.lock();
+        if open
+            .get(folder)
+            .is_some_and(|(s, _)| Arc::ptr_eq(s, &service))
+        {
+            open.remove(folder);
+        }
+        Answer::json(200, json!({ "closed": true }))
+    }
+
     fn init(&self, folder: &str, description: &str) -> Result<Value, Answer> {
         let dir = self.dir(folder)?;
         // One at a time, so two of them can't both make the same database.
@@ -500,6 +534,8 @@ struct Root {
     max_body: usize,
     /// Requests being answered now.
     busy: AtomicUsize,
+    /// How long `close` waits for a running command.
+    close_wait: Duration,
 }
 
 #[derive(Deserialize)]
@@ -549,6 +585,7 @@ pub fn run_root(
         token,
         max_body,
         busy: AtomicUsize::new(0),
+        close_wait: CLOSE_WAIT,
     });
     serve_root(&server, &state);
     bail!("the server stopped listening")
@@ -591,7 +628,8 @@ fn what(method: &Method, url: &str) -> String {
     let path = path_of(url);
     match path.strip_prefix("/db/").and_then(|r| r.split_once('/')) {
         Some((folder, command))
-            if is_folder(folder) && (command == "init" || tool(command).is_some()) =>
+            if is_folder(folder)
+                && (command == "init" || command == "close" || tool(command).is_some()) =>
         {
             format!("{folder} {command}")
         }
@@ -707,6 +745,12 @@ impl Root {
                 "a database's folder is named with 3 to 40 of a-z, 0-9 and -",
             );
         }
+        if command == "close" {
+            return match post {
+                true => self.pool.close(folder, self.close_wait),
+                false => Answer::error(405, "use POST").with("Allow", "POST"),
+            };
+        }
         if command == "init" {
             if !post {
                 return Answer::error(405, "use POST").with("Allow", "POST");
@@ -790,6 +834,12 @@ impl Root {
             .filter(|t| t.name != "load")
             .map(|t| describe(t, "/db/{folder}"))
             .collect();
+        commands.push(json!({
+            "path": "/db/{folder}/close",
+            "methods": ["POST"],
+            "description": "Let go of the database once the command running on it is done, so                             its folder can be moved. The next request opens it again.",
+            "arguments": { "type": "object", "properties": {}, "additionalProperties": false },
+        }));
         commands.push(json!({
             "path": "/db/{folder}/init",
             "methods": ["POST"],
@@ -1115,6 +1165,7 @@ pub mod tests {
             token: "sesame".into(),
             max_body: 1 << 20,
             busy: AtomicUsize::new(0),
+            close_wait: Duration::from_millis(300),
         });
         let server = Server::http("127.0.0.1:0").unwrap();
         let at = format!("http://{}", server.server_addr().to_ip().unwrap());
@@ -1545,5 +1596,80 @@ pub mod tests {
         assert_eq!(status, 403, "{v}");
         assert!(v.get("usage").is_none());
         assert!(seen.lock().unwrap().is_empty(), "the model was asked");
+    }
+
+    #[test]
+    fn close_lets_go_of_a_database_so_its_folder_can_be_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let (model_at, _) = stub(vec![]);
+        let (at, state) = start_root(root.path(), &model_at);
+        assert_eq!(init(&at, "app-one").0, 201);
+        // As TLB leaves it: in WAL mode, so -wal and -shm files come and go with connections.
+        let db = root.path().join("app-one/db.sqlite");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .unwrap();
+        drop(c);
+        let url = |cmd: &str| format!("{at}/db/app-one/{cmd}");
+        let text = r#"{"text": "Dee joined"}"#;
+        assert_eq!(send_with("POST", &url("insert"), TOKEN, Some(text)).0, 200);
+        assert_eq!(send_with("GET", &url("status"), TOKEN, None).0, 200);
+        let open = |name: &str| state.pool.lock().contains_key(name);
+        assert!(open("app-one"));
+
+        // A command in flight is waited for: past the bound, close says so and keeps it.
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        state
+            .pool
+            .get("app-one")
+            .ok()
+            .unwrap()
+            .script(Box::new(Held {
+                asked: Mutex::new(asked_tx),
+                go: Mutex::new(go_rx),
+                then: Scripted::new(todos_script()),
+            }));
+        let (prepare_url, brief) = (url("prepare"), post_todos().to_string());
+        let running =
+            std::thread::spawn(move || send_with("POST", &prepare_url, TOKEN, Some(&brief)));
+        asked.recv().unwrap();
+        let (status, v) = send_with("POST", &url("close"), TOKEN, None);
+        assert_eq!((status, &v["closed"]), (503, &json!(false)), "{v}");
+        assert!(open("app-one"));
+        // Within the bound, close answers once the command is done.
+        let close_url = url("close");
+        let closing = std::thread::spawn(move || send_with("POST", &close_url, TOKEN, None));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!closing.is_finished());
+        go.send(()).unwrap();
+        assert_eq!(running.join().unwrap().0, 200);
+        assert_eq!(closing.join().unwrap(), (200, json!({"closed": true})));
+        assert!(!open("app-one"));
+
+        // Nothing of TUD's has the folder open: it can be moved (on Windows too).
+        std::fs::rename(
+            root.path().join("app-one"),
+            root.path().join("trash-app-one"),
+        )
+        .unwrap();
+        assert_eq!(send_with("GET", &url("status"), TOKEN, None).0, 404);
+
+        // Closing what isn't open is fine; a bad name isn't; a later request opens it again.
+        let never = format!("{at}/db/never-open/close");
+        assert_eq!(
+            send_with("POST", &never, TOKEN, None),
+            (200, json!({"closed": true}))
+        );
+        assert_eq!(raw(&at, "POST", "/db/Bad_Name/close"), 400);
+        assert_eq!(send_with("GET", &url("close"), TOKEN, None).0, 405);
+        assert_eq!(send_with("POST", &url("close"), &[], None).0, 401);
+        std::fs::rename(
+            root.path().join("trash-app-one"),
+            root.path().join("app-one"),
+        )
+        .unwrap();
+        let (status, v) = send_with("GET", &url("status"), TOKEN, None);
+        assert_eq!((status, &v["database"]["pending"]), (200, &json!(1)));
     }
 }
