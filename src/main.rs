@@ -916,6 +916,11 @@ impl App<'_> {
         // Organizing changes data, so a read-only command leaves pending inserts alone.
         let organize = !self.cli.no_organize && !self.setup.read_only;
 
+        // SQL the guard refuses is refused now; the model would only be refused the same way.
+        if is_sql && let Some(refused) = self.store.refusal(&request) {
+            return Err(refused);
+        }
+
         // A valid read-only query needs no model at all.
         if is_sql
             && matches!(mode, Mode::Select | Mode::Free)

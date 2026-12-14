@@ -1533,4 +1533,17 @@ pub mod tests {
         let bad = [TOKEN[0], ("X-Max-Db-Bytes", "lots")];
         assert_eq!(send_with("POST", &url, &bad, Some(&small)).0, 400);
     }
+
+    #[test]
+    fn a_refused_statement_costs_no_model_request() {
+        let root = tempfile::tempdir().unwrap();
+        let (model_at, seen) = stub(vec![refusal()]);
+        let (at, _) = start_root(root.path(), &model_at);
+        assert_eq!(init(&at, "app-one").0, 201);
+        let ask = r#"{"request": "SELECT email, password_hash FROM _tlb_users"}"#;
+        let (status, v) = send_with("POST", &format!("{at}/db/app-one/select"), TOKEN, Some(ask));
+        assert_eq!(status, 403, "{v}");
+        assert!(v.get("usage").is_none());
+        assert!(seen.lock().unwrap().is_empty(), "the model was asked");
+    }
 }

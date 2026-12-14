@@ -723,6 +723,9 @@ impl Service {
                         f.body["size_limit_bytes"] = limit.into();
                         f
                     }
+                    (None, None) if crate::store::is_refusal(&e) => {
+                        Failure::new(403, format!("{e:#}"))
+                    }
                     (None, None) => Failure::failed(&e),
                 };
                 if !reply.messages.is_empty() {
@@ -1554,5 +1557,47 @@ pub mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0);
+    }
+
+    #[test]
+    fn sql_the_guard_refuses_is_answered_without_asking_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(dir.path());
+        let c = rusqlite::Connection::open(dir.path().join("t.sqlite")).unwrap();
+        c.execute_batch(
+            "CREATE TABLE _tlb_users (id INTEGER PRIMARY KEY, email TEXT, password_hash TEXT,
+                                      role TEXT, created_at TEXT);
+             CREATE VIEW users AS SELECT id, email, role, created_at AS created FROM _tlb_users;",
+        )
+        .unwrap();
+        // No model is scripted: had one been asked, the error would say "no model in tests".
+        for (name, sql) in [
+            ("select", "SELECT email, password_hash FROM _tlb_users"),
+            ("query", "SELECT email, password_hash FROM _tlb_users"),
+            ("query", "DELETE FROM _tud_ops"),
+            ("query", "SELECT 1; UPDATE _tlb_users SET role = 'admin'"),
+            ("delete", "DELETE FROM _tlb_users WHERE id = 1"),
+            ("select", "SELECT * FROM _tlb_sessions"),
+        ] {
+            let f = call(&s, name, json!({ "request": sql })).unwrap_err();
+            assert_eq!(f.status, 403, "{name} {sql}: {}", f.message());
+            assert!(f.message().contains("guard refuses"), "{}", f.message());
+            assert!(!f.message().contains("no model"), "{}", f.message());
+        }
+        let f = call(
+            &s,
+            "select",
+            json!({"request": "SELECT password_hash FROM _tlb_users"}),
+        )
+        .unwrap_err();
+        assert!(
+            f.message().contains("belongs to the backend"),
+            "{}",
+            f.message()
+        );
+        // SQL that fails for an ordinary reason still goes to the agent, as before.
+        let f = call(&s, "select", json!({"request": "select * from nosuch"})).unwrap_err();
+        assert!(f.message().contains("no model in tests"), "{}", f.message());
+        assert_ne!(f.status, 403);
     }
 }

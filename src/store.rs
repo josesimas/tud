@@ -1000,6 +1000,38 @@ impl Store {
         }))
     }
 
+    /// Why the guard refuses `sql` outright, if it does. Each statement is prepared under the
+    /// guard and none is run. SQL that fails for any other reason (a table that isn't there,
+    /// words that only look like SQL) gives None.
+    pub fn refusal(&self, sql: &str) -> Option<anyhow::Error> {
+        use rusqlite::fallible_iterator::FallibleIterator;
+        let checked = self.guarded(|| {
+            let mut batch = rusqlite::Batch::new(&self.conn, sql);
+            while batch.next()?.is_some() {}
+            Ok(())
+        });
+        let e = checked.err()?;
+        // SQLite looks a table up before it asks the authorizer, so one of TLB's that isn't
+        // there yet fails as missing; it is refused all the same.
+        let missing = format!("{e:#}")
+            .split("no such table: ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|t| {
+                t.trim_start_matches("main.")
+                    .trim_end_matches(':')
+                    .to_string()
+            })
+            .filter(|t| is_tlb(t));
+        if let Some(table) = missing {
+            return Some(anyhow::Error::new(Refused(format!(
+                "TUD's guard refuses this SQL; nothing ran: {table} belongs to the backend that \
+                 shares this database, and TUD can't read or write `_tlb_*` tables"
+            ))));
+        }
+        is_refusal(&e).then(|| e.context("TUD's guard refuses this SQL; nothing ran"))
+    }
+
     /// Runs a read-only statement outside any operation (used for direct SQL and final results).
     pub fn query(&self, sql: &str, max_rows: Option<usize>) -> Result<QueryResult> {
         self.guarded(|| run_query(&self.conn, sql, max_rows))
@@ -1067,7 +1099,10 @@ impl Store {
             params![verb, input],
         )?;
         let id = self.conn.last_insert_rowid();
-        let snapshot = if mutating && self.may_snapshot()? {
+        // In WAL mode the copy waits until commit, and is made only if the operation can't be
+        // undone without one (see `Op::commit`). Otherwise it is made now, as it always was.
+        let lazy = mutating && self.wal()?;
+        let snapshot = if mutating && !lazy && self.may_snapshot()? {
             let path = self.snapshot_dir.join(format!("op-{id}.sqlite"));
             let _ = std::fs::remove_file(&path);
             self.conn.execute_batch(&format!(
@@ -1104,10 +1139,41 @@ impl Store {
             ddl: RefCell::new(Vec::new()),
             done: Cell::new(false),
             before,
+            lazy,
             additive_only: Cell::new(false),
             dropped: RefCell::default(),
             usage: RefCell::new(None),
         })
+    }
+
+    fn wal(&self) -> Result<bool> {
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        Ok(mode.eq_ignore_ascii_case("wal"))
+    }
+
+    /// A snapshot of the database as last committed, made through a connection of its own.
+    /// In WAL mode that is the database as it was before the running operation, which holds
+    /// the write lock and has committed nothing. None if the database is over the size limit.
+    fn snapshot_committed(&self, id: i64) -> Result<Option<PathBuf>> {
+        if !self.may_snapshot()? {
+            return Ok(None);
+        }
+        let db = self
+            .conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| anyhow!("the database has no file to snapshot"))?;
+        let path = self.snapshot_dir.join(format!("op-{id}.sqlite"));
+        let _ = std::fs::remove_file(&path);
+        let other = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        other.busy_timeout(std::time::Duration::from_secs(5))?;
+        other.execute_batch(&format!(
+            "VACUUM INTO {}",
+            quote_literal(&path.to_string_lossy())
+        ))?;
+        Ok(Some(path))
     }
 
     /// Whether the database is small enough to snapshot.
@@ -1435,6 +1501,8 @@ pub struct Op<'s> {
     done: Cell<bool>,
     /// The user schema when the operation began (mutating operations only).
     before: Option<Schema>,
+    /// The snapshot is made at commit, and only if it is needed (WAL mode).
+    lazy: bool,
     /// Allow only additive schema changes (`policy.schema = "additive"` in a brief).
     additive_only: Cell<bool>,
     /// The tables, views and indexes its statements dropped, lower-cased.
@@ -1861,6 +1929,13 @@ impl<'s> Op<'s> {
                     json!({ "not_additive": "its row changes couldn't be recorded" }).to_string(),
                 ),
             };
+            // Only a schema change that dropping can't reverse needs a copy of the database.
+            let needs_snapshot = had_ddl && Additive::from_journal(inverse.as_deref()).is_none();
+            let snapshot = match (&self.snapshot, self.lazy && needs_snapshot) {
+                (Some(path), _) => Some(path.clone()),
+                (None, true) => self.store.snapshot_committed(self.id)?,
+                (None, false) => None,
+            };
             conn.execute(
                 "INSERT INTO _tud_journal(op_id, changeset, had_ddl, snapshot, rows_changed, statements, inverse)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1868,7 +1943,7 @@ impl<'s> Op<'s> {
                     self.id,
                     changeset,
                     had_ddl,
-                    if had_ddl { self.snapshot.as_ref().map(|p| p.to_string_lossy().to_string()) } else { None },
+                    if had_ddl { snapshot.as_ref().map(|p| p.to_string_lossy().to_string()) } else { None },
                     self.rows_changed.get(),
                     serde_json::to_string(&*self.statements.borrow())?,
                     inverse,
@@ -1955,6 +2030,30 @@ fn changeset_counts(changeset: &[u8]) -> Result<BTreeMap<String, i64>> {
         *out.entry(item.op()?.table_name().to_string()).or_default() += 1;
     }
     Ok(out)
+}
+
+/// A statement refused before SQLite's authorizer could be asked (a TLB table not there yet).
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `e` is the guard refusing a statement (SQLite's "not authorized").
+pub fn is_refusal(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.is::<Refused>()
+            || matches!(
+                c.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(f, _))
+                    if f.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+            )
+    })
 }
 
 /// Whether `e` is the file reaching its size limit (SQLite's "database or disk is full").
@@ -3346,5 +3445,87 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn in_wal_mode_a_copy_is_made_only_for_what_dropping_cant_undo() {
+        let (dir, s) = store();
+        s.conn
+            .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .unwrap();
+        seed(&s);
+        let copies = || {
+            std::fs::read_dir(dir.path().join("snapshots"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        let none: Vec<String> = Vec::new();
+        let journal_snapshot = |id: i64| -> Option<String> {
+            s.conn
+                .query_row(
+                    "SELECT snapshot FROM _tud_journal WHERE op_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // A prepare that only adds: no copy at any point.
+        let op = s.begin_op("prepare", "POST /todos", true).unwrap();
+        assert_eq!(copies(), none);
+        op.execute_schema(
+            "CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT);
+             ALTER TABLE employees ADD COLUMN team TEXT",
+        )
+        .unwrap();
+        let prepared = op.id;
+        op.commit("ok").unwrap();
+        assert_eq!((copies(), journal_snapshot(prepared)), (none.clone(), None));
+
+        // Rows only: none either.
+        let op = s.begin_op("free", "x", true).unwrap();
+        op.execute("INSERT INTO todos(title) VALUES ('milk')")
+            .unwrap();
+        assert_eq!(copies(), none);
+        op.commit("ok").unwrap();
+        assert_eq!(copies(), none);
+        assert!(s.undo(prepared, true).unwrap().starts_with("removed"));
+
+        // A change dropping can't undo gets its copy at commit, of the database before it.
+        let op = s.begin_op("free", "drop", true).unwrap();
+        op.execute("ALTER TABLE employees DROP COLUMN name")
+            .unwrap();
+        assert!(
+            copies()
+                .iter()
+                .all(|c| !c.contains(&format!("op-{}.", op.id)))
+        );
+        let rebuilt = op.id;
+        op.commit("ok").unwrap();
+        let path = journal_snapshot(rebuilt).unwrap();
+        let snap = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let n: i64 = snap
+            .query_row("SELECT count(name) FROM employees", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3, "the copy has the column and its rows");
+        let undo = s.begin_op("undo", "x", true).unwrap();
+        undo.undo(rebuilt, false).unwrap();
+        let undo_id = undo.id;
+        undo.commit("ok").unwrap();
+        assert_eq!(names(&s).len(), 3);
+        // The undo restored a snapshot, so it has a copy of its own and can itself be undone.
+        assert!(journal_snapshot(undo_id).is_some());
+        s.undo(undo_id, true).unwrap();
+        assert_eq!(columns(&s, "employees"), ["id"]);
+
+        // Outside WAL mode the copy is made when the operation begins, as before.
+        let (dir2, s2) = store();
+        let op = s2.begin_op("free", "x", true).unwrap();
+        let file = dir2.path().join(format!("snapshots/op-{}.sqlite", op.id));
+        assert!(file.exists());
+        op.commit("ok").unwrap();
+        assert!(!file.exists(), "no schema change, so it isn't kept");
     }
 }
