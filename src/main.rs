@@ -658,26 +658,32 @@ impl App<'_> {
         // A test that put a scripted model here has no login to take the settings from.
         #[cfg(test)]
         if self.provider.get().is_some() {
-            return Ok(Agent::new(self.provider()?, self.system()?, 20, false)
+            return Ok(Agent::new(self.provider()?, String::new(), 20, false)
+                .system_blocks(self.system_blocks()?)
                 .meter(&self.setup.meter)
                 .quiet(self.setup.quiet));
         }
         Ok(Agent::new(
             self.provider()?,
-            self.system()?,
+            String::new(),
             self.llm()?.max_turns,
             self.cli.verbose,
         )
+        .system_blocks(self.system_blocks()?)
         .meter(&self.setup.meter)
         .quiet(self.setup.quiet))
     }
 
     fn system(&self) -> Result<String> {
+        Ok(self.system_blocks()?.join("\n\n"))
+    }
+
+    /// The system prompt in its blocks: the instructions, then this database.
+    fn system_blocks(&self) -> Result<Vec<String>> {
         // A server for many databases keeps to its own prompt: the folder is the tenant's.
-        match self.setup.builtin_prompt {
-            true => agent::builtin_system_prompt(&self.store),
-            false => agent::system_prompt(&self.store, &self.ws.system_override()),
-        }
+        let override_path = self.ws.system_override();
+        let path = (!self.setup.builtin_prompt).then_some(override_path.as_path());
+        agent::system_blocks(&self.store, path)
     }
 
     /// Cache entries are tied to the instructions the model had when it made them.

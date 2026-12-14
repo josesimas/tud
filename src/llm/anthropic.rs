@@ -24,13 +24,27 @@ impl Anthropic {
         }
     }
 
-    fn body(&self, system: &str, messages: &[Message], tools: &[ToolDef]) -> Value {
+    fn body(&self, system: &[String], messages: &[Message], tools: &[ToolDef]) -> Value {
+        // A breakpoint after each block of the system prompt, so the tools and the blocks before
+        // a change are read from the cache: the first block is the same for every app, the
+        // next for one app, the next until the schema changes. At most three, since the
+        // automatic breakpoint on the growing history (top-level) takes the fourth of four.
+        let system: Vec<Value> = system
+            .iter()
+            .filter(|b| !b.trim().is_empty())
+            .enumerate()
+            .map(|(i, text)| match i < 3 {
+                true => {
+                    json!({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}})
+                }
+                false => json!({"type": "text", "text": text}),
+            })
+            .collect();
         let mut body = json!({
             "model": self.cfg.model,
             "max_tokens": self.cfg.max_tokens,
-            // Caches the tools + system prompt, and automatically the growing history.
             "cache_control": {"type": "ephemeral"},
-            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "system": system,
             "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
             "tools": tools.iter().map(|t| json!({
                 "name": t.name,
@@ -49,7 +63,12 @@ impl Anthropic {
 }
 
 impl Provider for Anthropic {
-    fn complete(&self, system: &str, messages: &[Message], tools: &[ToolDef]) -> Result<Response> {
+    fn complete(
+        &self,
+        system: &[String],
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<Response> {
         let url = format!("{}/v1/messages", self.cfg.base_url.trim_end_matches('/'));
         let mut headers = vec![
             ("x-api-key", self.key.clone()),
@@ -169,7 +188,15 @@ mod tests {
                 ],
             },
         ];
-        let b = a.body("sys", &msgs, &tools);
+        let b = a.body(&["sys".into(), "db".into(), String::new()], &msgs, &tools);
+        assert_eq!(
+            b["system"].as_array().unwrap().len(),
+            2,
+            "an empty block is left out"
+        );
+        assert_eq!(b["system"][1]["text"], "db");
+        assert_eq!(b["system"][1]["cache_control"]["type"], "ephemeral");
+        assert_eq!(b["cache_control"]["type"], "ephemeral");
         assert_eq!(b["model"], "claude-opus-5-5");
         assert_eq!(b["fallbacks"], "default");
         assert_eq!(b["output_config"]["effort"], "medium");

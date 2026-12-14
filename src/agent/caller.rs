@@ -253,6 +253,129 @@ pub fn returns_rows(sql: &str) -> bool {
         .any(|t| matches!(t, Token::Word(w) if w == "RETURNING"))
 }
 
+/// What a `sort` value may be to be let through as a `WHEN` of `CASE :sort`: a name, with `-`
+/// before it for descending, of at most 64 characters. A copy of TLB's `verify::sort_name`.
+pub fn sort_name(value: &str) -> bool {
+    let name = value.strip_prefix('-').unwrap_or(value);
+    let mut chars = name.chars();
+    value.len() <= 64
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[derive(Debug, PartialEq)]
+enum SortToken {
+    /// A string literal, unquoted.
+    Text(String),
+    /// A word, in lower case.
+    Word(String),
+    /// A parameter's name, `:sort` as `sort`.
+    Param(String),
+    Other,
+}
+
+/// The tokens of a statement, enough to find literals and what is around them. Comments and
+/// quoted names are skipped. A copy of TLB's `verify::sort_tokens`.
+fn sort_tokens(sql: &str) -> Vec<SortToken> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let name = |c: char| c.is_alphanumeric() || c == '_';
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '\'' {
+            let mut text = String::new();
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        text.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                text.push(chars[i]);
+                i += 1;
+            }
+            i += 1;
+            out.push(SortToken::Text(text));
+        } else if c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < chars.len() && chars[i] != close {
+                i += 1;
+            }
+            i += 1;
+            out.push(SortToken::Other);
+        } else if (c == ':' || c == '@' || c == '$') && chars.get(i + 1).is_some_and(|c| name(*c)) {
+            let start = i + 1;
+            i = start;
+            while i < chars.len() && name(chars[i]) {
+                i += 1;
+            }
+            out.push(SortToken::Param(chars[start..i].iter().collect()));
+        } else if name(c) {
+            let start = i;
+            while i < chars.len() && name(chars[i]) {
+                i += 1;
+            }
+            out.push(SortToken::Word(
+                chars[start..i].iter().collect::<String>().to_lowercase(),
+            ));
+        } else {
+            i += 1;
+            out.push(SortToken::Other);
+        }
+    }
+    out
+}
+
+/// Whether the statement has `value` as a literal anywhere but as the comparand of a `WHEN`
+/// (`WHEN 'value' THEN`) directly inside `CASE :sort ... END`. A copy of TLB's
+/// `verify::literal_outside_sort_case`.
+pub fn literal_outside_sort_case(sql: &str, value: &str) -> bool {
+    let tokens = sort_tokens(sql);
+    let word = |i: usize, w: &str| matches!(tokens.get(i), Some(SortToken::Word(x)) if x == w);
+    // For each CASE open here: whether its operand is :sort.
+    let mut cases: Vec<bool> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            SortToken::Word(w) if w == "case" => {
+                cases.push(matches!(tokens.get(i + 1), Some(SortToken::Param(p)) if p == "sort"));
+            }
+            SortToken::Word(w) if w == "end" => {
+                cases.pop();
+            }
+            SortToken::Text(text) if text == value => {
+                let comparand = cases.last() == Some(&true)
+                    && i > 0
+                    && word(i - 1, "when")
+                    && word(i + 1, "then");
+                if !comparand {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Word(String),
@@ -488,6 +611,60 @@ mod tests {
         ] {
             assert!(caller_uses_sql(leaky).is_err(), "{leaky}");
         }
+    }
+
+    /// TLB's `a_sort_value_is_a_name_of_bounded_length`.
+    #[test]
+    fn a_sort_value_is_a_name_of_bounded_length() {
+        for ok in ["spent_on", "-spent_on", "_x", "a1"] {
+            assert!(sort_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-",
+            "1abc",
+            "x' OR '1'='1",
+            "due on",
+            "a-b",
+            "--x",
+            "é",
+            &"a".repeat(65),
+        ] {
+            assert!(!sort_name(bad), "{bad}");
+        }
+        assert!(sort_name(&"a".repeat(64)));
+    }
+
+    /// TLB's `a_sort_value_is_let_through_only_as_a_when_of_case_sort`.
+    #[test]
+    fn a_sort_value_is_let_through_only_as_a_when_of_case_sort() {
+        let shaped = "SELECT id FROM t ORDER BY CASE :sort WHEN 'spent_on' THEN spent_on END, \
+                      case :sort when '-spent_on' then spent_on end DESC, id DESC";
+        assert!(!literal_outside_sort_case(shaped, "spent_on"));
+        assert!(!literal_outside_sort_case(shaped, "-spent_on"));
+        for elsewhere in [
+            // The other form is not the one the conventions give.
+            "SELECT id FROM t ORDER BY CASE WHEN :sort = 'spent_on' THEN spent_on END",
+            // A THEN arm, a CASE on something else, a nested CASE, a WHERE.
+            "SELECT id FROM t ORDER BY CASE :sort WHEN 'x' THEN 'spent_on' END",
+            "SELECT id FROM t ORDER BY CASE :other WHEN 'spent_on' THEN spent_on END",
+            "SELECT id FROM t ORDER BY CASE :sort WHEN 'x' THEN CASE kind WHEN 'spent_on' THEN 1 END END",
+            "SELECT id FROM t WHERE note = 'spent_on' ORDER BY CASE :sort WHEN 'spent_on' THEN spent_on END",
+            // A comparand that is more than the value.
+            "SELECT id FROM t ORDER BY CASE :sort WHEN 'spent_on' || '' THEN spent_on END",
+            // After the CASE has ended.
+            "SELECT CASE :sort WHEN 'a' THEN 1 END, 'spent_on' FROM t",
+        ] {
+            assert!(
+                literal_outside_sort_case(elsewhere, "spent_on"),
+                "{elsewhere}"
+            );
+        }
+        // A comment or a quoted name isn't a literal.
+        assert!(!literal_outside_sort_case(
+            "SELECT \"spent_on\" FROM t -- 'spent_on'",
+            "spent_on"
+        ));
     }
 
     #[test]

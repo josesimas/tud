@@ -94,7 +94,14 @@ pub struct Response {
 }
 
 pub trait Provider {
-    fn complete(&self, system: &str, messages: &[Message], tools: &[ToolDef]) -> Result<Response>;
+    /// `system` is the system prompt in blocks, each the same for more requests than the one
+    /// after it (all apps, one app, one schema), so a provider can cache them one by one.
+    fn complete(
+        &self,
+        system: &[String],
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<Response>;
 }
 
 pub fn from_config(cfg: &LlmConfig) -> Result<Box<dyn Provider>> {

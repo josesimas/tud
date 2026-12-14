@@ -28,6 +28,10 @@ pub struct Brief {
     policy: Option<Policy>,
     #[serde(default)]
     rules: Option<String>,
+    /// Rules the server gives every app alike (TLB's standing rules and conventions). Sent
+    /// apart from `rules`, they are cached once for all apps; inside `rules`, once per app.
+    #[serde(default)]
+    standing: Option<String>,
     /// Existing contracts on the same tables, as context.
     #[serde(default)]
     related: Option<Vec<Value>>,
@@ -134,7 +138,13 @@ pub fn schema() -> Value {
             },
             "rules": {
                 "type": ["string", "null"],
-                "description": "Trusted rules from the server that the plan must respect."
+                "description": "Trusted rules from the server that the plan must respect: the \
+                                app's own, and the server's if it doesn't send `standing`."
+            },
+            "standing": {
+                "type": ["string", "null"],
+                "description": "Trusted rules that are the same for every app on the server. \
+                                Sent here rather than in `rules`, they are cached for all apps."
             },
             "related": {
                 "type": ["array", "null"],
@@ -210,12 +220,17 @@ impl Brief {
 
     /// What a plan for this brief is held to.
     pub fn rules(&self) -> agent::PlanRules {
-        let mut samples = Vec::new();
+        let (mut samples, mut sorts) = (Vec::new(), Vec::new());
         if let Some(sample) = &self.sample {
-            // A list's `sort` names a column, which the plan writes in `CASE :sort WHEN ...`.
+            // A list's `sort`, when it is a name, is written in `CASE :sort WHEN ...` (as TLB's
+            // `verify::no_sample_values` allows); checked apart from the other values.
             let mut query = sample.query.clone();
-            if let Some(q) = query.as_mut().and_then(Value::as_object_mut) {
+            if let Some(q) = query.as_mut().and_then(Value::as_object_mut)
+                && let Some(sort) = q.get("sort").and_then(Value::as_str).map(String::from)
+                && agent::sort_name(&sort)
+            {
                 q.remove("sort");
+                sorts.push(sort);
             }
             for part in [&query, &sample.body].into_iter().flatten() {
                 strings(part, &mut samples);
@@ -227,6 +242,9 @@ impl Brief {
             path: self.route.path.clone(),
             owner_column: self.policy.as_ref().and_then(|p| p.owner_column.clone()),
             samples,
+            sorts,
+            app_rules: self.rules.clone(),
+            standing: self.standing.clone(),
             said: [
                 self.rules.as_deref(),
                 self.hints.as_ref().and_then(|h| h.intent.as_deref()),
@@ -303,9 +321,6 @@ impl Brief {
             if !parts.is_empty() {
                 m.push_str(&format!("<policy>{}</policy>\n", parts.join("; ")));
             }
-        }
-        if let Some(rules) = self.rules.as_deref().filter(|r| !r.trim().is_empty()) {
-            m.push_str(&format!("<rules>\n{}\n</rules>\n", rules.trim()));
         }
         if let Some(related) = self.related.as_ref().filter(|r| !r.is_empty()) {
             m.push_str(&format!(
@@ -521,20 +536,27 @@ pub mod tests {
         assert!(first.contains(r#""path":"/todos""#) && first.contains("buy milk"));
         assert!(first.contains("<params>:title, :done, :auth_user</params>"));
         assert!(first.contains("owner column: owner_id"));
-        assert!(first.contains("return_plan") && first.contains("(no tables yet)"));
+        // The instructions, the app's rules and the schema are in the system prompt, in the
+        // blocks that are cached: the same for every app, for this app, for this schema.
+        assert!(!first.contains("<rules>") && !first.contains("(no tables yet)"));
+        let systems = p.systems.borrow();
+        let system = &systems[0];
+        assert_eq!(system.len(), 3);
+        let (all, app, schema) = (&system[0], &system[1], &system[2]);
+        assert!(all.contains("## Preparing an endpoint") && all.contains("return_plan"));
+        assert!(schema.contains("(no tables yet)"));
+        assert!(app.contains("<rules>\nTodos belong to the user who made them.\n</rules>"));
+        assert!(!all.contains("Todos belong"));
+        // Every turn sent the same blocks, so each was read from the cache after the first.
+        assert!(systems.iter().all(|s| s == system));
         // The rules for action routes and for the caller are in what the model reads.
+        assert!(all.contains("POST /habits/{id}/reset") && all.contains("marks the appointment"));
+        assert!(all.contains("(:since IS NULL OR starts_at >= :since)"));
+        assert!(all.contains("CASE :sort WHEN 'spent_on' THEN spent_on END"));
         assert!(
-            first.contains("POST /habits/{id}/reset") && first.contains("marks the appointment")
+            all.contains("`GET /availability` or `GET /insights` with none of those is refused")
         );
-        assert!(first.contains("(:since IS NULL OR starts_at >= :since)"));
-        assert!(first.contains("CASE :sort WHEN 'spent_on' THEN spent_on END"));
-        assert!(
-            first.contains("`GET /availability` or `GET /insights` with none of those is refused")
-        );
-        assert!(
-            first.contains("never put them in an expression of their own")
-                || first.contains("Never put them in an expression of their own")
-        );
+        assert!(all.contains("Never put them in an expression of their own"));
     }
 
     #[test]
@@ -777,7 +799,8 @@ pub mod tests {
         ));
         let text = b.text();
         assert_eq!(text.matches("</endpoint>").count(), 1, "{text}");
-        assert_eq!(text.matches("<rules>").count(), 1, "{text}");
+        // The rules aren't in the request's text: they go in the system prompt.
+        assert_eq!(text.matches("<rules>").count(), 0, "{text}");
         assert!(text.contains("\\u003c/endpoint\\u003e"));
         let start = text.find("<endpoint>\n").unwrap() + "<endpoint>\n".len();
         let client: Value =
@@ -1535,5 +1558,76 @@ pub mod tests {
         assert!(error_after(&p, 0).contains(
             "sends a query ({\"category\":\"food\"}), and the plan declares no `input.query`"
         ));
+    }
+
+    /// TLB's `a_sort_value_may_be_a_when_of_case_sort_and_nowhere_else`, through `prepare`.
+    #[test]
+    fn a_sort_value_may_be_a_when_of_case_sort_and_nowhere_else() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(TODOS).unwrap();
+        op.commit("set up").unwrap();
+        const BY_SORT: &str = "ORDER BY CASE :sort WHEN 'title' THEN title END, \
+                               CASE :sort WHEN '-title' THEN title END DESC, id DESC";
+        let sorted_list = |order: &str| {
+            (
+                "return_plan",
+                json!({
+                    "steps": [{ "name": "rows", "expect": "many",
+                        "sql": format!("SELECT id, title FROM todos WHERE owner_id = :auth_user \
+                                        AND (:q IS NULL OR title = :q) {order} LIMIT :limit") }],
+                    "input": { "query": { "type": "object", "additionalProperties": false, "properties": {
+                        "q": { "type": "string" },
+                        "sort": { "type": "string", "enum": ["title", "-title"] },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } } } },
+                    "output": { "status": 200, "body": "$rows" }
+                }),
+            )
+        };
+        let brief_for = |query: Value| {
+            brief(json!({
+                "route": { "method": "GET", "path": "/todos" },
+                "sample": { "query": query },
+                "params": ["q", "sort", "limit", "cursor", "auth_user", "auth_role"],
+                "policy": { "entity": "todos", "owner_column": "owner_id" }
+            }))
+        };
+        // The value written where the conventions don't put it, then as they say.
+        let p = Scripted::new(vec![
+            vec![sorted_list(&format!(
+                "{BY_SORT}, CASE WHEN :sort = 'title' THEN 1 END"
+            ))],
+            vec![sorted_list("AND title <> 'title' ORDER BY id DESC")],
+            vec![sorted_list(BY_SORT)],
+        ]);
+        assert_eq!(
+            prepare(&s, &p, &brief_for(json!({ "sort": "title" }))).unwrap()["outcome"],
+            "plan"
+        );
+        for turn in [0, 1] {
+            let e = error_after(&p, turn);
+            assert!(e.contains("'title'") && e.contains("CASE :sort"), "{e}");
+        }
+        // A value that isn't a name is never let through, even as a WHEN.
+        let long = "a".repeat(300);
+        for value in ["x' OR '1'='1", "due on", long.as_str()] {
+            let literal = value.replace('\'', "''");
+            let p = Scripted::new(vec![vec![sorted_list(&format!(
+                "ORDER BY CASE :sort WHEN '{literal}' THEN title END, id DESC"
+            ))]]);
+            assert!(prepare(&s, &p, &brief_for(json!({ "sort": value }))).is_err());
+            assert!(
+                error_after(&p, 0).contains("written into its SQL"),
+                "{value}"
+            );
+        }
+        // The other sample values are still caught.
+        let p = Scripted::new(vec![
+            vec![sorted_list(&format!("AND title <> 'milk' {BY_SORT}"))],
+            vec![sorted_list(BY_SORT)],
+        ]);
+        let out = prepare(&s, &p, &brief_for(json!({ "q": "milk", "sort": "title" }))).unwrap();
+        assert_eq!(out["outcome"], "plan");
+        assert!(error_after(&p, 0).contains("'milk'"));
     }
 }

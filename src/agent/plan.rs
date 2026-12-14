@@ -35,8 +35,15 @@ pub struct PlanRules {
     /// The text values of the request's sample (its query and body), which must not be
     /// written into the SQL.
     pub samples: Vec<String>,
+    /// The sample's `sort` when it is a name (`sort_name`): let through only as a `WHEN` of
+    /// `CASE :sort`, and checked separately.
+    pub sorts: Vec<String>,
     /// What the brief's trusted parts say in words (its rules and the intent hint), lower-cased.
     pub said: String,
+    /// The brief's `rules`: trusted, and the same for every call of one app.
+    pub app_rules: Option<String>,
+    /// The brief's `standing`: the server's rules for every app.
+    pub standing: Option<String>,
     /// The required query parameters a GET plan was already sent back for.
     pub nudged: RefCell<BTreeSet<String>>,
     /// The request the route was made for, which the plan's `input` must take as the backend
@@ -219,6 +226,15 @@ pub fn check_plan(
                 bail!(
                     "step {name} has the request's value {literal} written into its SQL: bind \
                      it as a parameter (:name) instead, since every later caller would get it"
+                );
+            }
+        }
+        for value in rules.sorts.iter().filter(|v| v.chars().count() >= 3) {
+            if super::caller::literal_outside_sort_case(sql, value) {
+                bail!(
+                    "step {name} has the request's value '{value}' written into its SQL other \
+                     than as a WHEN of CASE :sort: order with CASE :sort WHEN '{value}' THEN \
+                     <column> END, and write the value nowhere else"
                 );
             }
         }

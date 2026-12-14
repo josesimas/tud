@@ -1305,7 +1305,7 @@ pub mod tests {
     impl Provider for Held {
         fn complete(
             &self,
-            system: &str,
+            system: &[String],
             messages: &[Message],
             tools: &[ToolDef],
         ) -> Result<crate::llm::Response> {
@@ -1772,5 +1772,106 @@ pub mod tests {
             Some("medium")
         );
         assert!(Args::try_parse_from(["tud", "--effort", "extreme"]).is_err());
+    }
+
+    #[test]
+    fn what_doesnt_change_between_compilations_is_in_the_cached_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let (model_at, seen) = stub(vec![refusal(), refusal(), refusal(), refusal()]);
+        let (at, _) = start_root(root.path(), &model_at);
+        for (folder, description) in [("app-one", "a todo app"), ("app-two", "a shop")] {
+            let body = json!({ "description": description }).to_string();
+            let url = format!("{at}/db/{folder}/init");
+            assert_eq!(send_with("POST", &url, TOKEN, Some(&body)).0, 201);
+        }
+        let standing = "Ids are integers. Times are ISO 8601 UTC.";
+        let prepare = |folder: &str, path: &str, rules: Value, standing: Option<&str>| {
+            let mut brief = json!({ "route": { "method": "GET", "path": path }, "params": [],
+                                    "rules": rules });
+            if let Some(s) = standing {
+                brief["standing"] = s.into();
+            }
+            let url = format!("{at}/db/{folder}/prepare");
+            let (status, v) = send_with("POST", &url, TOKEN, Some(&brief.to_string()));
+            assert_eq!(status, 200, "{v}");
+        };
+        prepare(
+            "app-one",
+            "/reports",
+            json!("Reports are monthly."),
+            Some(standing),
+        );
+        prepare(
+            "app-one",
+            "/summaries",
+            json!("Reports are monthly."),
+            Some(standing),
+        );
+        prepare(
+            "app-two",
+            "/stock",
+            json!("Stock is counted daily."),
+            Some(standing),
+        );
+        // The older shape: the server's rules inside `rules`.
+        prepare(
+            "app-two",
+            "/orders",
+            json!(format!("{standing}\n\nStock is counted daily.")),
+            None,
+        );
+
+        let seen = seen.lock().unwrap();
+        let bodies: Vec<&Value> = seen.iter().map(|(_, b)| b).collect();
+        assert_eq!(bodies.len(), 4);
+        let block = |b: &Value, i: usize| b["system"][i]["text"].as_str().unwrap().to_string();
+        let (one_a, one_b, two_a, two_b) = (bodies[0], bodies[1], bodies[2], bodies[3]);
+
+        // Every block is a breakpoint, and the history has the automatic one: four in all.
+        for b in &bodies {
+            let system = b["system"].as_array().unwrap();
+            assert_eq!(system.len(), 3, "{b}");
+            assert!(
+                system
+                    .iter()
+                    .all(|s| s["cache_control"]["type"] == "ephemeral")
+            );
+            assert_eq!(b["cache_control"]["type"], "ephemeral");
+        }
+        // The tools and the first block are the same bytes for every app.
+        for b in [one_b, two_a] {
+            assert_eq!(b["tools"].to_string(), one_a["tools"].to_string());
+            assert_eq!(block(b, 0), block(one_a, 0));
+        }
+        let global = block(one_a, 0);
+        assert!(global.contains("## Preparing an endpoint") && global.contains(standing));
+        assert!(!global.contains("monthly") && !global.contains("todo app"));
+        // The second is the same for one app, and differs between apps.
+        assert_eq!(block(one_b, 1), block(one_a, 1));
+        assert_ne!(block(two_a, 1), block(one_a, 1));
+        assert!(
+            block(one_a, 1).contains("a todo app")
+                && block(one_a, 1).contains("Reports are monthly.")
+        );
+        // The schema, unchanged by two refusals, is the same too.
+        assert_eq!(block(one_b, 2), block(one_a, 2));
+        // Only the request is in the message.
+        let first = |b: &Value| {
+            b["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(first(one_a).contains("/reports") && !first(one_a).contains("monthly"));
+        assert!(!first(one_a).contains("## Preparing an endpoint"));
+        // Without `standing`, the server's rules are cached with the app's, not for all apps.
+        assert_eq!(
+            block(two_b, 0),
+            global.replace(
+                &format!("\n<standing_rules>\n{standing}\n</standing_rules>\n"),
+                ""
+            )
+        );
+        assert!(block(two_b, 1).contains(standing));
     }
 }

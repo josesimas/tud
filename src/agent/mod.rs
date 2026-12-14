@@ -16,6 +16,7 @@ use crate::llm::{Block, Message, Provider, Role, StopReason, Usage};
 use crate::store::{Op, Store};
 use crate::usage::Meter;
 
+pub use caller::sort_name;
 pub use plan::{PlanRules, Sample, check_plan, is_name};
 
 /// Loads a structured blob into a table, as the `bulk_load` tool does.
@@ -118,7 +119,8 @@ pub enum Outcome {
 
 pub struct Agent<'a> {
     provider: &'a dyn Provider,
-    system: String,
+    /// The system prompt in blocks: the instructions, then the database.
+    system: Vec<String>,
     max_turns: u32,
     verbose: bool,
     usage: Cell<Usage>,
@@ -137,7 +139,7 @@ impl<'a> Agent<'a> {
     pub fn new(provider: &'a dyn Provider, system: String, max_turns: u32, verbose: bool) -> Self {
         Agent {
             provider,
-            system,
+            system: vec![system],
             max_turns,
             verbose,
             usage: Cell::new(Usage::default()),
@@ -172,6 +174,12 @@ impl<'a> Agent<'a> {
         self
     }
 
+    /// The system prompt in its blocks (`system_blocks`), so each can be cached apart.
+    pub fn system_blocks(mut self, blocks: Vec<String>) -> Self {
+        self.system = blocks;
+        self
+    }
+
     /// What the brief holds a plan to: the names it may bind and more (`prepare`).
     pub fn rules(mut self, rules: PlanRules) -> Self {
         self.rules = rules;
@@ -187,6 +195,7 @@ impl<'a> Agent<'a> {
         let defs = tools::definitions(mode);
         let only = self.only.as_deref();
         self.trace.borrow_mut().clear();
+        let system = self.system_for(mode, store)?;
         let mut messages = vec![Message::user_text(first_message(
             store, mode, request, is_sql, only,
         )?)];
@@ -197,7 +206,7 @@ impl<'a> Agent<'a> {
                 m.before_turn()?;
             }
             let started = Instant::now();
-            let resp = self.provider.complete(&self.system, &messages, &defs);
+            let resp = self.provider.complete(&system, &messages, &defs);
             if let Some(m) = self.meter {
                 m.after_turn(resp.as_ref().ok().map(|r| r.usage), started.elapsed());
             }
@@ -302,6 +311,50 @@ impl<'a> Agent<'a> {
         )
     }
 
+    /// The system prompt for a run, in blocks from the most widely shared to the least, so that
+    /// a provider's cache keeps what doesn't change. For `prepare`: the instructions with the
+    /// prepare prompt and the server's standing rules (the same for every app), then the
+    /// database with the app's rules (the same for one app), then the schema (the same until
+    /// it changes). Worked out once, so the blocks stay the same across the run's turns.
+    fn system_for(&self, mode: Mode, store: &Store) -> Result<Vec<String>> {
+        let mut blocks = self.system.clone();
+        if mode != Mode::Prepare {
+            return Ok(blocks);
+        }
+        if blocks.is_empty() {
+            blocks.push(String::new());
+        }
+        blocks[0].push_str(&format!("\n\n## Preparing an endpoint\n\n{PREPARE_PROMPT}"));
+        if let Some(standing) = self
+            .rules
+            .standing
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            blocks[0].push_str(&format!(
+                "\n<standing_rules>\n{}\n</standing_rules>\n",
+                standing.trim()
+            ));
+        }
+        if blocks.len() < 2 {
+            blocks.push(String::new());
+        }
+        if let Some(rules) = self
+            .rules
+            .app_rules
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        {
+            blocks[1].push_str(&format!("\n<rules>\n{}\n</rules>\n", rules.trim()));
+        }
+        blocks.truncate(2);
+        blocks.push(format!(
+            "<schema>\n{}</schema>\n",
+            tools::schema_text(store)?
+        ));
+        Ok(blocks)
+    }
+
     /// A run's cost as `history` shows it, in the shape of an answer's `usage`.
     fn usage_json(&self, u: Usage, turns: u32, took: Duration) -> serde_json::Value {
         let (provider, model) = self.meter.map(|m| m.names()).unwrap_or_default();
@@ -321,21 +374,20 @@ impl<'a> Agent<'a> {
 
 /// The base prompt (or `./system.md`), plus the database description and learned notes.
 pub fn system_prompt(store: &Store, override_path: &Path) -> Result<String> {
-    let base = match std::fs::read_to_string(override_path) {
-        Ok(s) => s,
-        Err(_) => BASE_PROMPT.to_string(),
-    };
-    with_database(base, store)
+    Ok(system_blocks(store, Some(override_path))?.join("\n\n"))
 }
 
-/// As `system_prompt`, with the built-in prompt whatever the database's folder holds.
-pub fn builtin_system_prompt(store: &Store) -> Result<String> {
-    with_database(BASE_PROMPT.to_string(), store)
+/// The system prompt in two blocks: the instructions (the built-in prompt, or the override
+/// file if there is one), which are the same for every database, and this database.
+pub fn system_blocks(store: &Store, override_path: Option<&Path>) -> Result<Vec<String>> {
+    let base = override_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| BASE_PROMPT.to_string());
+    Ok(vec![base, database_text(store)?])
 }
 
-fn with_database(base: String, store: &Store) -> Result<String> {
-    let mut out = base;
-    out.push_str("\n\n## This database\n\n");
+fn database_text(store: &Store) -> Result<String> {
+    let mut out = String::from("## This database\n\n");
     out.push_str(&format!(
         "Name: {}\n",
         store.meta("name")?.unwrap_or_default()
@@ -391,8 +443,14 @@ fn first_message(
 ) -> Result<String> {
     let mut m = format!("<command>{}</command>\n", mode.verb());
     if mode == Mode::Prepare {
-        // Already laid out in tags of its own.
+        // Already laid out in tags of its own. The instructions and the schema are in the
+        // system prompt, where they are cached.
         m.push_str(request);
+        m.push_str(
+            "\nCompile this endpoint as the system prompt's section on preparing an endpoint \
+             says. The tables are in its <schema>.\n",
+        );
+        return Ok(m);
     } else if !request.is_empty() {
         let kind = if is_sql { " kind=\"sql\"" } else { "" };
         m.push_str(&format!("<request{kind}>{request}</request>\n"));

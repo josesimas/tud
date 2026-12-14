@@ -21,8 +21,9 @@ impl OpenAi {
         }
     }
 
-    fn body(&self, system: &str, messages: &[Message], tools: &[ToolDef]) -> Value {
-        let mut msgs = vec![json!({"role": "system", "content": system})];
+    fn body(&self, system: &[String], messages: &[Message], tools: &[ToolDef]) -> Value {
+        // One system message: these providers cache a repeated prefix by themselves.
+        let mut msgs = vec![json!({"role": "system", "content": system.join("\n\n")})];
         for m in messages {
             msgs.extend(message_json(m));
         }
@@ -39,7 +40,12 @@ impl OpenAi {
 }
 
 impl Provider for OpenAi {
-    fn complete(&self, system: &str, messages: &[Message], tools: &[ToolDef]) -> Result<Response> {
+    fn complete(
+        &self,
+        system: &[String],
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<Response> {
         let url = format!(
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')

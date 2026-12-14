@@ -13,6 +13,8 @@ pub struct Scripted {
     turns: RefCell<VecDeque<Vec<(String, Value)>>>,
     /// Every request's messages, for assertions on what the agent sent back.
     pub seen: RefCell<Vec<Vec<Message>>>,
+    /// Every request's system prompt, in its blocks.
+    pub systems: RefCell<Vec<Vec<String>>>,
 }
 
 impl Scripted {
@@ -25,6 +27,7 @@ impl Scripted {
                     .collect(),
             ),
             seen: RefCell::new(Vec::new()),
+            systems: RefCell::new(Vec::new()),
         }
     }
 }
@@ -32,10 +35,11 @@ impl Scripted {
 impl Provider for Scripted {
     fn complete(
         &self,
-        _system: &str,
+        system: &[String],
         messages: &[Message],
         _tools: &[ToolDef],
     ) -> Result<Response> {
+        self.systems.borrow_mut().push(system.to_vec());
         self.seen.borrow_mut().push(messages.to_vec());
         let turn = self
             .turns
