@@ -332,12 +332,9 @@ pub fn call(
             return Ok(Step::Done(Outcome::Query { sql, message }));
         }
         "return_plan" => {
-            return Ok(Step::Done(Outcome::Plan(plan::check_plan(
-                store,
-                input,
-                rules,
-                &op.created_tables()?,
-            )?)));
+            let checked = plan::check_plan(store, input, rules, &op.created_tables()?)?;
+            plan::optional_filters(rules, input)?;
+            return Ok(Step::Done(Outcome::Plan(checked)));
         }
         "refuse_plan" => {
             return Ok(Step::Done(Outcome::Refusal(plan::check_refusal(

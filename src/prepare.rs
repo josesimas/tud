@@ -222,6 +222,16 @@ impl Brief {
             path: self.route.path.clone(),
             owner_column: self.policy.as_ref().and_then(|p| p.owner_column.clone()),
             samples,
+            said: [
+                self.rules.as_deref(),
+                self.hints.as_ref().and_then(|h| h.intent.as_deref()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase(),
+            nudged: Default::default(),
         }
     }
 
@@ -506,6 +516,10 @@ pub mod tests {
         assert!(
             first.contains("POST /habits/{id}/reset") && first.contains("marks the appointment")
         );
+        assert!(first.contains("(:since IS NULL OR starts_at >= :since)"));
+        assert!(
+            first.contains("`GET /availability` or `GET /insights` with none of those is refused")
+        );
         assert!(
             first.contains("never put them in an expression of their own")
                 || first.contains("Never put them in an expression of their own")
@@ -699,6 +713,7 @@ pub mod tests {
                     { "name": "big", "expect": "many",
                       "sql": "SELECT id, total FROM big_orders WHERE user_id = :auth_user" }
                 ],
+                "input": { "body": { "type": "object", "properties": { "product_id": { "type": "integer" } } } },
                 "output": { "status": 201, "body": { "id": "$new_order.id", "big": "$big" } }
             }),
         )]]);
@@ -1265,5 +1280,134 @@ pub mod tests {
         );
         assert_eq!(prepare(&s, &p, &b).unwrap()["outcome"], "plan");
         assert!(error_after(&p, 0).contains("a GET plan may only read"));
+    }
+
+    #[test]
+    fn a_bound_name_the_input_doesnt_declare_is_sent_back() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT,
+                                 owner_id INTEGER NOT NULL)",
+        )
+        .unwrap();
+        op.commit("set up").unwrap();
+        let update = "UPDATE notes SET title = :title, body = :body WHERE id = :id \
+                      AND owner_id = :auth_user RETURNING id, title, body";
+        let plan = |input: Value| {
+            (
+                "return_plan",
+                json!({ "steps": [{ "name": "note", "expect": "one", "sql": update }],
+                        "input": input, "output": { "status": 200, "body": "$note" } }),
+            )
+        };
+        let p = Scripted::new(vec![
+            // As the measured model answered: nothing declared.
+            vec![plan(json!({}))],
+            vec![plan(
+                json!({ "body": { "type": "object", "properties": { "title": { "type": "string" } } } }),
+            )],
+            vec![plan(json!({ "body": { "type": "object", "properties": {
+                "title": { "type": "string" }, "body": { "type": "string" } } } }))],
+        ]);
+        let b = brief(json!({
+            "route": { "method": "PUT", "path": "/notes/{id}" },
+            "sample": { "path": { "id": 1 }, "body": { "title": "Ideas v2", "body": "Plant basil" } },
+            "params": ["id", "body", "title", "auth_user", "auth_role"],
+            "policy": { "entity": "notes", "owner_column": "owner_id" }
+        }));
+        let out = prepare(&s, &p, &b).unwrap();
+        assert_eq!(out["outcome"], "plan");
+        let e = error_after(&p, 0);
+        assert!(
+            e.contains("step note binds :title, but `input` doesn't declare title"),
+            "{e}"
+        );
+        assert!(e.contains("`input.body`"), "{e}");
+        assert!(error_after(&p, 1).contains("binds :body"));
+    }
+
+    #[test]
+    fn a_get_plan_is_asked_once_to_make_its_query_parameters_optional() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(
+            "CREATE TABLE appointments (id INTEGER PRIMARY KEY AUTOINCREMENT, starts_at TEXT,
+                                        owner_id INTEGER NOT NULL)",
+        )
+        .unwrap();
+        op.commit("set up").unwrap();
+        let plan = |sql: &str, required: Value| {
+            (
+                "return_plan",
+                json!({ "steps": [{ "name": "rows", "expect": "many", "sql": sql }],
+                        "input": { "query": { "type": "object", "required": required, "properties": {
+                            "since": { "type": "string" }, "until": { "type": "string" } } } },
+                        "output": { "status": 200, "body": "$rows" } }),
+            )
+        };
+        let strict = "SELECT id, starts_at FROM appointments WHERE owner_id = :auth_user \
+                      AND starts_at >= :since AND starts_at <= :until";
+        let loose = "SELECT id, starts_at FROM appointments WHERE owner_id = :auth_user \
+                     AND (:since IS NULL OR starts_at >= :since) AND (:until IS NULL OR starts_at <= :until)";
+        let brief_with = |rules: Option<&str>| {
+            let mut v = json!({
+                "route": { "method": "GET", "path": "/appointments" },
+                "sample": { "query": { "since": "2027-01-01", "until": "2027-01-31" } },
+                "params": ["since", "until", "auth_user", "auth_role"],
+                "policy": { "entity": "appointments", "owner_column": "owner_id" }
+            });
+            if let Some(r) = rules {
+                v["rules"] = r.into();
+            }
+            brief(v)
+        };
+
+        // Sent back once; the model makes them optional.
+        let p = Scripted::new(vec![
+            vec![plan(strict, json!(["since", "until"]))],
+            vec![plan(loose, json!([]))],
+        ]);
+        let out = prepare(&s, &p, &brief_with(None)).unwrap();
+        assert_eq!(out["outcome"], "plan");
+        assert_eq!(out["input"]["query"]["required"], json!([]));
+        let e = error_after(&p, 0);
+        assert!(
+            e.contains("makes since, until required")
+                && e.contains("(:since IS NULL OR column = :since)"),
+            "{e}"
+        );
+
+        // A soft rule: the same requirement sent again stands.
+        let p = Scripted::new(vec![
+            vec![plan(strict, json!(["since", "until"]))],
+            vec![plan(strict, json!(["since", "until"]))],
+        ]);
+        let out = prepare(&s, &p, &brief_with(None)).unwrap();
+        assert_eq!(out["input"]["query"]["required"], json!(["since", "until"]));
+
+        // And the brief's rules may ask for it.
+        let p = Scripted::new(vec![vec![plan(strict, json!(["since", "until"]))]]);
+        let rules = Some("since and until are required: an agenda is always for a period.");
+        assert_eq!(
+            prepare(&s, &p, &brief_with(rules)).unwrap()["outcome"],
+            "plan"
+        );
+
+        // Only a GET's query is held to it.
+        let p = Scripted::new(vec![vec![(
+            "return_plan",
+            json!({ "steps": [{ "name": "row", "expect": "one",
+                "sql": "INSERT INTO appointments (starts_at, owner_id) VALUES (:since, :auth_user) RETURNING id" }],
+                "input": { "query": { "type": "object", "required": ["since"],
+                    "properties": { "since": { "type": "string" } } } },
+                "output": { "status": 201, "body": "$row" } }),
+        )]]);
+        let b = brief(json!({
+            "route": { "method": "POST", "path": "/appointments" },
+            "params": ["since", "auth_user"],
+            "policy": { "entity": "appointments", "owner_column": "owner_id" }
+        }));
+        assert_eq!(prepare(&s, &p, &b).unwrap()["outcome"], "plan");
     }
 }

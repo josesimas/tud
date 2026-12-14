@@ -1,6 +1,7 @@
 //! Checking what `prepare` ends with: a plan (SQL steps with named parameters, to be run later
 //! by someone else) or a refusal. Nothing here runs a step.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,6 +35,10 @@ pub struct PlanRules {
     /// The text values of the request's sample (its query and body), which must not be
     /// written into the SQL.
     pub samples: Vec<String>,
+    /// What the brief's trusted parts say in words (its rules and the intent hint), lower-cased.
+    pub said: String,
+    /// The required query parameters a GET plan was already sent back for.
+    pub nudged: RefCell<BTreeSet<String>>,
 }
 
 impl PlanRules {
@@ -45,6 +50,37 @@ impl PlanRules {
             .map(String::from)
             .collect()
     }
+}
+
+/// The parameters of a GET's query string are filters, sorting and paging, which a caller may
+/// leave out (`GET /todos` as well as `GET /todos?done=true`). The first plan that requires one
+/// is sent back. The same requirement sent again stands, the model having said the route can't
+/// answer without it, and so does one the brief's rules or intent ask for in words. Checked when
+/// the model returns a plan, not again before the commit.
+pub fn optional_filters(rules: &PlanRules, plan: &Json) -> Result<()> {
+    if rules.method != "GET" {
+        return Ok(());
+    }
+    let required: Vec<&str> = plan["input"]["query"]["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .filter(|n| !(rules.said.contains("required") && rules.said.contains(&n.to_lowercase())))
+        .collect();
+    if required.is_empty() || !rules.nudged.borrow_mut().insert(required.join(",")) {
+        return Ok(());
+    }
+    let first = required[0];
+    bail!(
+        "`input.query.required` makes {} required, so a plain {} without them would be refused. \
+         Query parameters of a GET are filters, sorting and paging, and a caller may leave them \
+         out: take them out of `required` and write each filter so that it applies only when \
+         given, such as (:{first} IS NULL OR column = :{first}). If this route truly can't answer \
+         without them, send the same plan again",
+        required.join(", "),
+        rules.path
+    )
 }
 
 /// The JSON Schema types.
@@ -86,6 +122,8 @@ pub fn check_plan(
     // What the output may refer to: each step's expectation and columns.
     let mut given: Vec<(&str, &str, Vec<String>)> = Vec::new();
     let mut binds_caller = false;
+    // The request's names each step binds, so `input` can be held to them.
+    let mut bound: Vec<(&str, String)> = Vec::new();
     for (i, step) in steps.iter().enumerate() {
         let name = step["name"]
             .as_str()
@@ -128,6 +166,11 @@ pub fn check_plan(
             }
         }
         binds_caller |= info.params.iter().any(|p| p == ":auth_user");
+        for p in info.params.iter().filter_map(|p| p.strip_prefix(':')) {
+            if !p.starts_with("auth_") {
+                bound.push((name, p.to_string()));
+            }
+        }
         if expect != "none" && info.columns == 0 {
             bail!(
                 "step {name} expects `{expect}` but its statement returns no rows; add RETURNING, \
@@ -256,6 +299,20 @@ pub fn check_plan(
         .ok_or_else(|| anyhow!("`output.status` must be an HTTP status code"))?;
     let body = plan["output"].get("body").cloned().unwrap_or(Json::Null);
     check_references(&body, &given)?;
+
+    // A name a step binds comes from the path or from a declared input; nothing else gives it.
+    if let Some((step, p)) = bound.iter().find(|(_, p)| !sources.contains(p)) {
+        let part = match rules.method.as_str() {
+            "GET" | "DELETE" | "HEAD" => "query",
+            _ => "body",
+        };
+        bail!(
+            "step {step} binds :{p}, but `input` doesn't declare {p}, so nothing would provide \
+             it: add {p} to the properties of `input.{part}` (or of the part of the request it \
+             comes from), such as \"input\": {{\"{part}\": {{\"type\": \"object\", \
+             \"properties\": {{\"{p}\": {{\"type\": \"string\"}}}}}}}}"
+        );
+    }
 
     if let Some(owner) = &rules.owner_column {
         for table in created {
