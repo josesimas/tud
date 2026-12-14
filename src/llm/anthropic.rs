@@ -123,12 +123,13 @@ fn parse_response(v: &Value) -> Result<Response> {
             _ => Block::Opaque(b.clone()),
         })
         .collect();
+    // Reads from the cache are priced apart; writes to it count as input.
     let usage = Usage {
         input_tokens: v["usage"]["input_tokens"].as_u64().unwrap_or(0)
-            + v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)
             + v["usage"]["cache_creation_input_tokens"]
                 .as_u64()
                 .unwrap_or(0),
+        cached_input_tokens: v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0),
         output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
     };
     Ok(Response {
@@ -191,6 +192,20 @@ mod tests {
         assert_eq!(r.stop, StopReason::ToolUse);
         assert!(matches!(r.content[0], Block::Opaque(_)));
         assert!(matches!(&r.content[1], Block::ToolUse { name, .. } if name == "reply"));
+        let r = parse_response(&json!({
+            "stop_reason": "end_turn", "content": [],
+            "usage": {"input_tokens": 3, "cache_creation_input_tokens": 5,
+                      "cache_read_input_tokens": 700, "output_tokens": 4}
+        }))
+        .unwrap();
+        assert_eq!(
+            r.usage,
+            Usage {
+                input_tokens: 8,
+                cached_input_tokens: 700,
+                output_tokens: 4
+            }
+        );
         let e = parse_response(&json!({"stop_reason": "refusal", "content": [],
             "stop_details": {"category": "cyber"}}));
         assert!(e.unwrap_err().to_string().contains("cyber"));

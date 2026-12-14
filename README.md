@@ -216,6 +216,7 @@ $ curl -H "Authorization: Bearer $TUD_TOKEN" -d '{"text": "Mary Gaugin moved to 
 | Path | Arguments | What it does |
 |---|---|---|
 | `GET /` | | The commands, with the JSON Schema of their arguments. |
+| `GET /health` | | Whether the server is up; needs no token. |
 | `GET /status` | | The database, its tables and row counts, pending inserts and the model in use. |
 | `POST /select` | `request`, `limit`, `explain`, `no_cache` | Ask for data, in words or SQL. Also answers to `GET /select?request=...`. |
 | `POST /query` | the same | Anything, in words or SQL, including changes (a free-form request). |
@@ -224,10 +225,10 @@ $ curl -H "Authorization: Bearer $TUD_TOKEN" -d '{"text": "Mary Gaugin moved to 
 | `POST /delete`, `POST /correct` | `request` | As on the command line. |
 | `POST /organize` | | Organize pending inserts now. |
 | `GET /history` | `limit`, `after_id` | Recent operations. |
-| `POST /undo` | `id`, `cascade` | Revert an operation. |
+| `POST /undo` | `id`, `cascade`, `dry_run` | Revert an operation, or with `dry_run` say how it would be reverted and what would be lost. |
 | `POST /prepare` | `route`, `sample`, `params`, `hints`, `policy`, `rules`, `related`, `extend` | For a backend built on this database: compile one HTTP endpoint into a plan (see below). |
 
-Rows come back as `columns` (their order), `rows` and `row_count`, with `truncated` when `limit` cut them short. Anything said in words is a `tud_message` list, and `explain` adds the SQL that ran as `sql`. A failure is `{"error": "..."}` with status 400 (a mistake in the request), 401 (no or wrong token), 403, 404 (no such command, operation or database) or 500 (the command failed).
+Rows come back as `columns` (their order), `rows` and `row_count`, with `truncated` when `limit` cut them short. Anything said in words is a `tud_message` list, and `explain` adds the SQL that ran as `sql`. A failure is `{"error": "..."}` with status 400 (a mistake in the request), 401 (no or wrong token), 403, 404 (no such command, operation or database), 422 (stopped by its budget, see below), 503 (with `--root`, too much model work waiting), 507 (with `--root`, over the size limit sent with it) or 500 (the command failed).
 
 Things to know:
 
@@ -265,6 +266,42 @@ $ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7883/prepare -d '{
 - While preparing, the model can create and alter tables but not change rows. The sample is never stored.
 - Instead of a plan the answer can be `{"outcome": "refuse", "reason": "ambiguous" | "duplicate" | "unsupported", "message": ..., "same_as": ...}`, where `same_as` names the existing table that already holds what was asked for. A route that names an existing thing differently (`/tasks` when there is a `todos` table) is always refused as `duplicate` rather than quietly served from that table, unless `policy.entity` names the table. A refusal, like a failure, leaves the schema as it was.
 - `op_id` is the operation in `history`; `undo` with `cascade` reverts its schema change. Plans are not kept in TUD's cache: the caller keeps them.
+
+### What a command costs, and a budget
+
+Every answer of a command that asked the model, a failure included, carries what it cost:
+
+```json
+"usage": {"provider": "anthropic", "model": "claude-opus-5-5", "input_tokens": 1200,
+          "cached_input_tokens": 5000, "output_tokens": 40, "turns": 2, "ms": 5400}
+```
+
+The same object is kept with the operation, and `history` gives each operation its `usage` (null if the model wasn't asked) and `undoable`. `cached_input_tokens` were read from the provider's prompt cache and are not part of `input_tokens` (which counts writes to the cache). `ms` is the time spent waiting on the model. `select`, `query`, `delete`, `correct`, `organize`, `load` and `prepare` also take `"budget": {"max_turns", "max_output_tokens", "deadline_ms"}`, any of them: before each request to the model TUD checks them, and when one is reached the command stops with status 422, `"budget_exceeded": "<limit>"` and its operation rolled back. `deadline_ms` counts from when the command arrived.
+
+`query`, `delete` and `correct` take `"read_only": true`, which makes TUD change nothing whatever the request says: `query` is answered as `select` would answer it, and `delete` and `correct` are refused with 403.
+
+### Many databases: `tud serve --root`
+
+For a platform that hosts many databases, `tud serve --root /data/apps` serves every database under that folder, one per subfolder, from one process. The model is the server's, never a database's:
+
+```console
+$ export TUD_TOKEN=some-long-secret ANTHROPIC_API_KEY=sk-...
+$ tud serve --root /data/apps --model claude-opus-5-5 --prepare-model claude-haiku-5-5
+$ curl -H "Authorization: Bearer $TUD_TOKEN" -d '{"description": "a todo app"}' http://127.0.0.1:7883/db/my-app/init
+$ curl -H "Authorization: Bearer $TUD_TOKEN" -d '{"route": ...}' http://127.0.0.1:7883/db/my-app/prepare
+```
+
+- **Paths.** `POST /db/<folder>/init` (`description`) creates `db.sqlite` and `.tud/config.toml` in `<folder>`, which may already exist. Every command above is at `/db/<folder>/<command>`, except `load`, which reads the server's files and is refused (send files to `insert`). `GET /health` needs no token and says how busy the server is. A folder is named with 3 to 40 of `a-z`, `0-9` and `-`; anything else is refused with 400 before the disk is looked at, and nothing else in a request becomes a path. A folder without a database is a 404: TUD never looks in the folders above it.
+- **The model.** `--provider`, `--model` and `--base-url` (or `TUD_PROVIDER`, `TUD_MODEL`) choose it, `--prepare-model` gives `prepare` its own, and the key is read at start from the provider's usual variable, the one named by `--api-key-env`, or `--api-key-file`. Logins, the keychain, `~/.tud`, a database's `login` and `[llm]`, and a `system.md` in its folder are all ignored, and the file is always `db.sqlite`.
+- **A key per request.** A request with `X-Model-Key` uses that key for itself alone, with `X-Model-Provider` (`anthropic`, `opencode` or `openrouter`; default the server's) and `X-Model` (default the server's) if given. The key is never written to the folder, the journal or the log.
+- **Many at once.** Each database runs one command at a time, and different databases run side by side, each request on its own thread. At most `--model-slots` (16) commands talk to the model at once and `--model-queue` (32) more wait; past that a command is refused with 503 and `Retry-After`. A database nobody has asked for in `--idle-secs` (600) is let go.
+- **`prepare` with `policy.schema = "additive"`** refuses, as the model tries it, any schema change other than creating a table, adding a column or creating an index; `policy.entity` may then be left out.
+- **The log** has one line per request: the folder, the command, the status, the time and the tokens, never a request's text.
+- **The backend's tables.** A backend that shares the database keeps tables named `_tlb_*` and a read-only view `users` (`id`, `email`, `role`, `created`). Neither the agent nor SQL sent to TUD can read or write `_tlb_*` tables; `users` can be read and joined (only the columns the view itself reads from them), and nothing named `users` or `_tlb_*` can be created, changed or dropped. `describe_schema` shows `users` as a read-only view and leaves `_tlb_*` out, a `prepare` for a route that manages users is refused, and undo of every kind leaves those tables and the view as they are. Where there is no `users` view (a database of your own), `users` is an ordinary name; `_tlb_*` is always off limits.
+- **History kept.** `--keep-snapshots` (3), `--snapshot-days` (3), `--max-snapshot-mb` (256: a larger database isn't snapshotted, so only additive schema changes to it can be undone), `--journal-days` (30) and `--journal-mb` (64) bound what each database keeps; 0 is no limit. A database's own config can't change them. Snapshots are pruned when a command commits; an operation whose journal entry was pruned stays in `history` with `"undoable": false`, and `undo` says why it can't. `status` reports `database.sizes`: `database_bytes` (the file and its write-ahead log), `journal_bytes` and `snapshot_bytes`, `snapshots`.
+- **A size limit per request.** `X-Max-Db-Bytes: <n>` keeps the database file to `n` bytes for that command. A command that runs into it is rolled back with status 507 and `"size_limit_bytes": n`.
+- `status` and `init` answers carry no paths of the server's.
+- `--max-body-mb` (256) limits the size of a request, here and in `tud serve`.
 
 ### MCP, for agents
 
@@ -353,11 +390,16 @@ $ tud cli history --after-id 12      # also: tud cli undo 13
 $ tud organize          # organize pending inserts now (otherwise it happens on the next command)
 $ tud history           # recent operations
 $ tud undo 5            # revert operation 5 without involving the LLM
+$ tud undo 5 --dry-run  # say how it would be reverted and what would be lost
 $ tud --explain select 'all employees'   # also show the SQL that ran
 $ tud -v delete '...'   # show every tool call the agent makes
 ```
 
-Every command runs in one transaction and is journaled as a SQLite session changeset, so any data change can be reverted precisely. Commands that change the schema also keep a snapshot in `.tud/snapshots/`.
+Every command runs in one transaction and is journaled as a SQLite session changeset, so any data change can be reverted precisely. Commands that change the schema also keep a snapshot in `.tud/snapshots/` (the last 20).
+
+A command whose schema changes only added things (new tables, new columns, new indexes) is undone by dropping exactly what it added, newest first, after reverting its own row changes to tables that were already there; rows in other tables, written before or since, stay as they are. Anything else (a dropped or renamed table or column, a column added with `REFERENCES`, which SQLite can't drop, or rows changed in a table in the same command that added a column to it) is undone by restoring the snapshot, which also reverts every later command and so needs `cascade`. If dropping fails when the undo runs (say a later command indexed the new column), TUD restores the snapshot instead, if it still has one. An additive undo whose tables or columns later commands wrote rows to also needs `cascade`, since those rows go with them; `--dry-run` (`dry_run` in the API) lists them first.
+
+`tud history` shows what each command cost in tokens and which can no longer be undone.
 
 
 ## The cache

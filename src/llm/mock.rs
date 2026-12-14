@@ -55,7 +55,12 @@ impl Provider for Scripted {
         Ok(Response {
             content,
             stop: StopReason::ToolUse,
-            usage: Usage::default(),
+            // The same for every turn, so tests can count.
+            usage: Usage {
+                input_tokens: 100,
+                cached_input_tokens: 50,
+                output_tokens: 10,
+            },
         })
     }
 }

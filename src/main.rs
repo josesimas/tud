@@ -19,6 +19,7 @@ mod server;
 mod service;
 mod store;
 mod tui;
+mod usage;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -138,6 +139,9 @@ enum Cmd {
         /// Allow undoing a schema change, which also reverts every later operation.
         #[arg(long)]
         cascade: bool,
+        /// Only say what undoing it would do and what would be lost.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Look for indexes (and new tables) that would speed up the queries this database gets.
     ///
@@ -186,11 +190,20 @@ enum Cmd {
         #[arg(long, env = "TUD_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// The folder `load` may read files from (default: the database's folder).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "root")]
         files: Option<PathBuf>,
         /// The folder of the database to serve (default: the current one).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "root")]
         dir: Option<PathBuf>,
+        /// Serve every database under this folder, one per subfolder, at /db/<folder>/<command>,
+        /// with the model given here rather than the databases' own settings.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// The largest request body accepted, in megabytes.
+        #[arg(long, default_value_t = 256)]
+        max_body_mb: usize,
+        #[command(flatten)]
+        hosting: Box<server::Hosting>,
     },
     /// Run as an MCP server on standard input and output, for agents to use the database here.
     Mcp {
@@ -311,9 +324,16 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
             token,
             files,
             dir,
+            root,
+            max_body_mb,
+            hosting,
         } => {
+            let max_body = max_body_mb.saturating_mul(1 << 20);
+            if let Some(root) = root {
+                return server::run_root(root, hosting, host, *port, token.clone(), max_body);
+            }
             let service = service::Service::at(dir.as_deref(), &cli)?;
-            return server::run(service, host, *port, token.clone(), files.clone());
+            return server::run(service, host, *port, token.clone(), files.clone(), max_body);
         }
         Cmd::Mcp { dir } => {
             let service = service::Service::at(dir.as_deref(), &cli)?;
@@ -343,6 +363,7 @@ fn run(cli: Cli, interactive: bool) -> Result<()> {
         messages: Default::default(),
         capture: None,
         max_rows: None,
+        setup: Setup::default(),
     };
     let result = app.dispatch(cmd);
     // Also after a failure: what was said before it still counts.
@@ -357,18 +378,53 @@ struct Reply {
     messages: Vec<String>,
     /// The SQL that ran, when it was asked for.
     sql: Vec<String>,
+    /// What the model cost, if it was asked anything.
+    usage: Option<serde_json::Value>,
+    /// Why the command was stopped, if its budget or the server's cap stopped it.
+    stopped: Option<usage::Stop>,
+    /// The size limit, if the command ran into it.
+    full: Option<u64>,
 }
 
-/// Runs `work` against the database in (or above) `dir` for a server: nothing goes to standard
-/// output. What was said before a failure is kept, so both come back.
+/// What a server decides for one command, beyond the options of the command line.
+#[derive(Default)]
+struct Setup {
+    /// The model to use instead of the one the database and the user's logins choose.
+    llm: Option<LlmConfig>,
+    /// Use the built-in prompt even if the database's folder has a `system.md`.
+    builtin_prompt: bool,
+    /// Change nothing, whatever is asked: pending inserts aren't organized either.
+    read_only: bool,
+    /// Keep requests and data out of standard error, which is a server's log.
+    quiet: bool,
+    /// How much history to keep, instead of TUD's usual amount.
+    retention: Option<store::Retention>,
+    /// The most bytes the database file may grow to during the command.
+    max_db_bytes: Option<u64>,
+    /// `users` is TLB's even before its view exists (a server for many databases).
+    reserve_users: bool,
+    meter: usage::Meter,
+}
+
+/// Runs `work` against the database of `ws` for a server: nothing goes to standard output.
+/// What was said before a failure is kept, so both come back.
 fn capture(
-    dir: &Path,
+    ws: Workspace,
     cli: &Cli,
     max_rows: Option<usize>,
+    setup: Setup,
     work: impl FnOnce(&App) -> Result<()>,
 ) -> Result<(Reply, Result<()>)> {
-    let ws = Workspace::discover(dir)?;
     let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
+    if let Some(retention) = setup.retention {
+        store.set_retention(retention);
+    }
+    if setup.reserve_users {
+        store.reserve_users();
+    }
+    if let Some(bytes) = setup.max_db_bytes {
+        store.limit_size(bytes)?;
+    }
     let app = App {
         ws,
         store,
@@ -377,9 +433,17 @@ fn capture(
         messages: Default::default(),
         capture: Some(Default::default()),
         max_rows,
+        setup,
     };
     let result = work(&app);
-    Ok((app.capture.unwrap_or_default().into_inner(), result))
+    let mut reply = app.capture.unwrap_or_default().into_inner();
+    reply.usage = app.setup.meter.report();
+    reply.stopped = app.setup.meter.stopped();
+    reply.full = app.store.hit_size_limit().or_else(|| match &result {
+        Err(e) if store::is_full(e) => app.setup.max_db_bytes,
+        _ => None,
+    });
+    Ok((reply, result))
 }
 
 impl App<'_> {
@@ -406,7 +470,18 @@ impl App<'_> {
                 Ok(())
             }
             Cmd::History { limit } => app.history(*limit),
-            Cmd::Undo { op_id, cascade } => {
+            Cmd::Undo {
+                op_id,
+                dry_run: true,
+                ..
+            } => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&app.store.undo_preview(*op_id)?)?
+                );
+                Ok(())
+            }
+            Cmd::Undo { op_id, cascade, .. } => {
                 app.say(capitalize(&app.store.undo(*op_id, *cascade)?));
                 Ok(())
             }
@@ -519,6 +594,8 @@ struct App<'c> {
     capture: Option<std::cell::RefCell<Reply>>,
     /// The most rows a query gives back (servers only).
     max_rows: Option<usize>,
+    /// What a server set for this command.
+    setup: Setup,
 }
 
 impl App<'_> {
@@ -555,11 +632,25 @@ impl App<'_> {
         logins::resolve(Some(&self.ws.config), &Logins::load()?)
     }
 
+    /// The model settings: the server's if it gave them, else the database's and the logins'.
+    fn llm(&self) -> Result<LlmConfig> {
+        match &self.setup.llm {
+            Some(llm) => Ok(llm.clone()),
+            // A test never reaches a real model through the logins of whoever runs it.
+            #[cfg(test)]
+            None => bail!("no model in tests: script one, or give a server's"),
+            #[cfg(not(test))]
+            None => Ok(self.active()?.llm),
+        }
+    }
+
     fn provider(&self) -> Result<&dyn llm::Provider> {
         if let Some(p) = self.provider.get() {
             return Ok(p.as_ref());
         }
-        let p = llm::from_config(&self.active()?.llm)?;
+        let llm = self.llm()?;
+        let p = llm::from_config(&llm)?;
+        self.setup.meter.name(&llm);
         Ok(self.provider.get_or_init(|| p).as_ref())
     }
 
@@ -567,18 +658,26 @@ impl App<'_> {
         // A test that put a scripted model here has no login to take the settings from.
         #[cfg(test)]
         if self.provider.get().is_some() {
-            return Ok(Agent::new(self.provider()?, self.system()?, 20, false));
+            return Ok(Agent::new(self.provider()?, self.system()?, 20, false)
+                .meter(&self.setup.meter)
+                .quiet(self.setup.quiet));
         }
         Ok(Agent::new(
             self.provider()?,
             self.system()?,
-            self.active()?.llm.max_turns,
+            self.llm()?.max_turns,
             self.cli.verbose,
-        ))
+        )
+        .meter(&self.setup.meter)
+        .quiet(self.setup.quiet))
     }
 
     fn system(&self) -> Result<String> {
-        agent::system_prompt(&self.store, &self.ws.system_override())
+        // A server for many databases keeps to its own prompt: the folder is the tenant's.
+        match self.setup.builtin_prompt {
+            true => agent::builtin_system_prompt(&self.store),
+            false => agent::system_prompt(&self.store, &self.ws.system_override()),
+        }
     }
 
     /// Cache entries are tied to the instructions the model had when it made them.
@@ -814,11 +913,13 @@ impl App<'_> {
         };
         let output = self.cli.output.clone().or(file);
         let is_sql = looks_like_sql(&request);
+        // Organizing changes data, so a read-only command leaves pending inserts alone.
+        let organize = !self.cli.no_organize && !self.setup.read_only;
 
         // A valid read-only query needs no model at all.
         if is_sql
             && matches!(mode, Mode::Select | Mode::Free)
-            && (self.cli.no_organize || self.store.pending_blobs()?.is_empty())
+            && (!organize || self.store.pending_blobs()?.is_empty())
             && let Ok(result) = self.store.query(&request, self.max_rows)
         {
             // Recorded like any query, so `tud optimise` knows the database gets it.
@@ -828,7 +929,7 @@ impl App<'_> {
             return self.show(&result, output.as_deref(), None);
         }
 
-        if !self.cli.no_organize {
+        if organize {
             self.organize(false)?;
         }
         let answers = matches!(mode, Mode::Select | Mode::Free);
@@ -843,13 +944,17 @@ impl App<'_> {
         }
 
         let agent = self.agent()?;
-        let op = self
-            .store
-            .begin_op(mode.verb(), &request, mode != Mode::Select)?;
+        let op = self.store.begin_op(
+            mode.verb(),
+            &request,
+            mode != Mode::Select && !self.setup.read_only,
+        )?;
         if mode == Mode::Correct {
             // Whatever is being corrected shouldn't be served again.
             for r in cache::forget_last_answer(&self.store, op.id)? {
-                eprintln!("tud: forgot the saved answer to {r:?}");
+                if !self.setup.quiet {
+                    eprintln!("tud: forgot the saved answer to {r:?}");
+                }
             }
         }
         self.store.start_reads();
@@ -941,7 +1046,11 @@ impl App<'_> {
                     Err(e) => {
                         op.rollback(&format!("saved answer #{id} failed: {e:#}"))?;
                         self.store.cache_delete(&[id])?;
-                        eprintln!("tud: the saved answer no longer runs ({e:#}); asking the model");
+                        if !self.setup.quiet {
+                            eprintln!(
+                                "tud: the saved answer no longer runs ({e:#}); asking the model"
+                            );
+                        }
                         return Ok(false);
                     }
                 };
@@ -1254,13 +1363,18 @@ impl App<'_> {
         let mut t = comfy_table::Table::new();
         t.load_style(comfy_table::presets::UTF8_FULL_CONDENSED)
             .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
-            .set_header(["id", "when", "verb", "status", "request", "result"]);
+            .set_header([
+                "id", "when", "verb", "status", "request", "result", "tokens",
+            ]);
         for o in ops {
-            let status = if o.had_ddl {
+            let mut status = if o.had_ddl {
                 format!("{} (schema)", o.status)
             } else {
-                o.status
+                o.status.clone()
             };
+            if o.status == "committed" && !o.undoable {
+                status.push_str(", can't undo");
+            }
             t.add_row([
                 o.id.to_string(),
                 o.ts,
@@ -1268,6 +1382,7 @@ impl App<'_> {
                 status,
                 truncate(&o.input, 60),
                 truncate(o.summary.as_deref().unwrap_or(""), 80),
+                o.usage.as_deref().map(tokens).unwrap_or_default(),
             ]);
         }
         println!("{t}");
@@ -1473,6 +1588,18 @@ fn collect_files(paths: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// What an operation's model use cost, for the history table: `1200 in (+5000 cached), 40 out`.
+fn tokens(usage: &str) -> String {
+    let u: serde_json::Value = serde_json::from_str(usage).unwrap_or_default();
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    format!(
+        "{} in (+{} cached), {} out",
+        n("input_tokens"),
+        n("cached_input_tokens"),
+        n("output_tokens")
+    )
+}
+
 fn truncate(s: &str, max: usize) -> String {
     let flat = s.replace('\n', " ");
     if flat.chars().count() <= max {
@@ -1611,5 +1738,11 @@ mod tests {
         assert!(looks_like_sql("delete from x where id=1"));
         assert!(!looks_like_sql("all employees"));
         assert!(!looks_like_sql("select"));
+    }
+
+    #[test]
+    fn the_history_table_shows_tokens() {
+        let u = r#"{"input_tokens": 1200, "cached_input_tokens": 5000, "output_tokens": 40}"#;
+        assert_eq!(tokens(u), "1200 in (+5000 cached), 40 out");
     }
 }

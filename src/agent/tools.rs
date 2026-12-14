@@ -386,7 +386,7 @@ fn query_json(r: &crate::store::QueryResult) -> Json {
 
 pub fn schema_text(store: &Store) -> Result<String> {
     let tables = store.describe()?;
-    if tables.is_empty() {
+    if tables.is_empty() && !store.has_users_view()? {
         return Ok("(no tables yet)\n".into());
     }
     let mut out = String::new();
@@ -411,6 +411,16 @@ pub fn schema_text(store: &Store) -> Result<String> {
             })
             .collect();
         out.push_str(&format!("  {}\n", cols.join(", ")));
+    }
+    if let Some(v) = store.users_view()? {
+        let cols: Vec<&str> = v.columns.iter().map(|c| c.name.as_str()).collect();
+        out.push_str(&format!(
+            "{} (view, {} rows) - the app's users, kept by the backend: read-only; join it, \
+             never write to it or make a table of that name\n  {}\n",
+            v.name,
+            v.rows,
+            cols.join(", ")
+        ));
     }
     Ok(out)
 }

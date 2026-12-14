@@ -36,6 +36,8 @@ pub fn run_stdio(service: &Service) -> Result<()> {
     let caller = Caller {
         files: None,
         default_limit: Some(ROW_LIMIT),
+        own_model: None,
+        max_db_bytes: None,
     };
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -181,6 +183,8 @@ mod tests {
         let caller = Caller {
             files: None,
             default_limit: Some(2),
+            own_model: None,
+            max_db_bytes: None,
         };
         handle_text(s, &caller, &message.to_string())
     }

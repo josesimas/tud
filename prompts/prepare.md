@@ -12,6 +12,11 @@ What to do:
 2. Do not store the sample values. No row is inserted, updated or deleted by this command.
 3. Finish with `return_plan`, or with `refuse_plan`.
 
+The app's users:
+
+- A view named `users` in the schema is the app's users, kept by the backend. Join it where a plan needs who someone is (for example the email of a row's owner), but never write to it, and never create, alter or drop anything named `users` or starting with `_tlb_`: TUD refuses it. A route that creates, changes or deletes users (signing up, editing a profile) is the backend's own job; refuse it as `unsupported`.
+- When `<policy>` says the schema changes are additive only, the only changes allowed are creating tables, adding columns and creating indexes. Anything else is refused as soon as you try it.
+
 The plan:
 
 - `steps` run in order inside one transaction on one connection. Each is exactly one SQL statement (`SELECT`, `INSERT`, `UPDATE` or `DELETE`; no schema changes, no transaction control) with a `name` and an `expect`: `one` (exactly one row, otherwise the call fails as not found), `optional` (one row or none), `many` (any number of rows) or `none` (no rows are returned). A step whose rows the response needs must return them: use `RETURNING` on a write.

@@ -184,7 +184,9 @@ pub fn check_refusal(store: &Store, input: &Json) -> Result<Json> {
         .ok_or_else(|| anyhow!("`message` must say why, in a sentence"))?;
     let mut out = json!({ "reason": reason, "message": message });
     if let Some(table) = input["same_as"].as_str().filter(|t| !t.is_empty()) {
-        if !store.user_tables()?.iter().any(|t| t == table) {
+        let users =
+            table.eq_ignore_ascii_case(crate::store::USERS_VIEW) && store.has_users_view()?;
+        if !users && !store.user_tables()?.iter().any(|t| t == table) {
             bail!("`same_as` must name an existing table, and there is none named {table}");
         }
         out["same_as"] = table.into();

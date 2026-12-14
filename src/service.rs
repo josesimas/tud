@@ -2,7 +2,7 @@
 //! object and gives one back: rows as `columns` and `rows`, anything said as `tud_message`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -10,10 +10,27 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::agent::Mode;
-use crate::config::Workspace;
+use crate::config::{CONFIG_FILE, Config, LlmConfig, ProviderKind, TUD_DIR, Workspace};
 use crate::logins::Logins;
-use crate::store::value_to_json;
-use crate::{App, Cli, Reply, cli, excel, pdf, prepare};
+use crate::store::{Retention, Store, value_to_json};
+use crate::usage::{Budget, Gate, Meter, Stop, budget_schema};
+use crate::{App, Cli, Reply, Setup, cli, excel, pdf, prepare};
+
+/// The database file of every database a server for many holds.
+pub const HOSTED_DB: &str = "db.sqlite";
+
+/// What a server for many databases (`tud serve --root`) decides for all of them: the model
+/// comes from here, never from a database's folder or anyone's logins.
+pub struct Hosted {
+    /// With its key already read.
+    pub llm: LlmConfig,
+    /// A model for `prepare`, if not `llm`'s.
+    pub prepare_model: Option<String>,
+    /// The cap on model work in flight, shared by every database.
+    pub gate: Arc<Gate>,
+    /// How much history every database keeps; a database's own config can't change it.
+    pub retention: Retention,
+}
 
 /// The database in one folder, and the options every command runs with.
 pub struct Service {
@@ -30,6 +47,8 @@ pub struct Service {
     lock: Mutex<()>,
     /// Where the logins are, when not in the user's home (tests).
     logins_file: Option<PathBuf>,
+    /// Set when one server holds many databases; see `Hosted`.
+    hosted: Option<Arc<Hosted>>,
     /// A scripted model for the next command that needs one.
     #[cfg(test)]
     model: Mutex<Option<Box<dyn crate::llm::Provider + Send>>>,
@@ -42,6 +61,20 @@ pub struct Caller {
     pub files: Option<PathBuf>,
     /// The most rows a query gives back unless it sets `limit` itself. None: all of them.
     pub default_limit: Option<usize>,
+    /// A model key sent with the request, used for it alone (hosted databases only).
+    pub own_model: Option<OwnModel>,
+    /// The most bytes the database file may grow to in this request (hosted databases only).
+    pub max_db_bytes: Option<u64>,
+}
+
+/// A model key that came with one request (`X-Model-Key`). It is used for that request and
+/// never written anywhere.
+pub struct OwnModel {
+    pub key: String,
+    /// None: the server's provider.
+    pub provider: Option<ProviderKind>,
+    /// None: the server's model, or the provider's usual one.
+    pub model: Option<String>,
 }
 
 /// A command that didn't work: an HTTP status and `{"error": ..., "tud_message"?: [...]}`.
@@ -106,7 +139,13 @@ fn ask_schema() -> Value {
             "no_cache": {
                 "type": "boolean",
                 "description": "Ask the model even if an earlier answer could be reused."
-            }
+            },
+            "read_only": {
+                "type": "boolean",
+                "description": "Change nothing, even if the request asks to: `query` answers as \
+                                `select` would, and `delete` and `correct` are refused."
+            },
+            "budget": budget_schema()
         },
         "required": ["request"],
         "additionalProperties": false
@@ -116,6 +155,19 @@ fn ask_schema() -> Value {
 fn nothing_schema() -> Value {
     json!({ "type": "object", "properties": {}, "additionalProperties": false })
 }
+
+fn budget_only_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "budget": budget_schema() },
+        "additionalProperties": false
+    })
+}
+
+/// The commands that may ask the model, and so take a `budget`.
+const USES_MODEL: &[&str] = &[
+    "select", "query", "delete", "correct", "organize", "load", "prepare",
+];
 
 pub const TOOLS: &[Tool] = &[
     Tool {
@@ -194,7 +246,8 @@ pub const TOOLS: &[Tool] = &[
                     "batch": {
                         "type": "integer", "minimum": 1,
                         "description": "How many files the model organizes at a time (default 8)."
-                    }
+                    },
+                    "budget": budget_schema()
                 },
                 "required": ["paths"],
                 "additionalProperties": false
@@ -223,7 +276,7 @@ pub const TOOLS: &[Tool] = &[
                       on the next command.",
         read_only: false,
         destructive: false,
-        schema: nothing_schema,
+        schema: budget_only_schema,
     },
     Tool {
         name: "history",
@@ -255,7 +308,14 @@ pub const TOOLS: &[Tool] = &[
                     "id": { "type": "integer", "description": "The operation to undo." },
                     "cascade": {
                         "type": "boolean",
-                        "description": "Allow undoing a schema change, with everything after it."
+                        "description": "Allow an undo that also reverts later operations (a \
+                                        snapshot restore) or drops rows they wrote (an additive \
+                                        undo)."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Change nothing: say how it would be undone and what would \
+                                        be lost."
                     }
                 },
                 "required": ["id"],
@@ -277,7 +337,11 @@ pub const TOOLS: &[Tool] = &[
         read_only: false,
         // Its agent can alter tables, and so drop a column.
         destructive: true,
-        schema: prepare::schema,
+        schema: || {
+            let mut schema = prepare::schema();
+            schema["properties"]["budget"] = budget_schema();
+            schema
+        },
     },
 ];
 
@@ -294,6 +358,8 @@ struct Ask {
     explain: bool,
     #[serde(default)]
     no_cache: bool,
+    #[serde(default)]
+    read_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -327,11 +393,27 @@ struct Undo {
     id: i64,
     #[serde(default)]
     cascade: bool,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nothing {}
+
+/// Takes `budget` off a command's arguments, so the rest reads as before.
+fn take_budget(args: &Value) -> Result<(Value, Budget), Failure> {
+    let mut args = match args {
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
+    let budget = match args.as_object_mut().and_then(|a| a.remove("budget")) {
+        None | Some(Value::Null) => Budget::default(),
+        Some(b) => serde_json::from_value(b)
+            .map_err(|e| Failure::bad(format!("bad arguments: `budget`: {e}")))?,
+    };
+    Ok((args, budget))
+}
 
 /// Reads a command's arguments; none at all is the same as `{}`.
 fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, Failure> {
@@ -368,20 +450,133 @@ impl Service {
             no_organize: cli.no_organize,
             lock: Mutex::new(()),
             logins_file: None,
+            hosted: None,
             #[cfg(test)]
             model: Mutex::new(None),
         })
+    }
+
+    /// The database in `dir`, for a server that holds many. Nothing about it comes from the
+    /// process: not the working directory, not the options it was started with.
+    pub fn hosted(dir: PathBuf, hosted: Arc<Hosted>) -> Service {
+        Service {
+            dir,
+            here: false,
+            // Telling each tool call would put requests and rows in the server's log.
+            verbose: false,
+            explain: false,
+            no_cache: false,
+            no_organize: false,
+            lock: Mutex::new(()),
+            logins_file: None,
+            hosted: Some(hosted),
+            #[cfg(test)]
+            model: Mutex::new(None),
+        }
+    }
+
+    /// Makes a hosted database in `dir`, named `name`: `db.sqlite` and `.tud/config.toml`.
+    pub fn init_hosted(dir: &Path, name: &str, description: &str) -> Result<Value, Failure> {
+        if dir.join(TUD_DIR).join(CONFIG_FILE).exists() {
+            return Err(Failure::new(
+                409,
+                format!("there is already a database in {name}"),
+            ));
+        }
+        let made = || -> Result<()> {
+            std::fs::create_dir_all(dir)?;
+            let ws = Workspace::create(
+                dir,
+                Config {
+                    db: HOSTED_DB.into(),
+                    login: None,
+                    llm: None,
+                    cache: Default::default(),
+                },
+            )?;
+            let store = crate::Store::open(&ws.db_path(), ws.snapshot_dir())?;
+            store.init(name, description)
+        };
+        made().map_err(|e| Failure::failed(&e))?;
+        Ok(json!({ "database": { "name": name, "description": description } }))
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// The database this serves. A hosted one is its folder's alone: no folder above it is
+    /// looked at, its file is always `db.sqlite`, and the folder's config can't choose a model.
+    fn workspace(&self) -> Result<Workspace> {
+        if self.hosted.is_none() {
+            return Workspace::discover(&self.dir);
+        }
+        if !self.dir.join(TUD_DIR).join(CONFIG_FILE).is_file() {
+            let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
+            bail!("no database named {name}");
+        }
+        let cache = Workspace::load(&self.dir)
+            .map(|ws| ws.config.cache)
+            .unwrap_or_default();
+        Ok(Workspace {
+            root: self.dir.clone(),
+            config: Config {
+                db: HOSTED_DB.into(),
+                login: None,
+                llm: None,
+                cache,
+            },
+        })
+    }
+
     /// The name of the database here, if there is one.
     pub fn database(&self) -> Result<String> {
-        let ws = Workspace::discover(&self.dir)?;
+        let ws = self.workspace()?;
         let store = crate::Store::open(&ws.db_path(), ws.snapshot_dir())?;
         Ok(store.meta("name")?.unwrap_or_else(|| "?".into()))
+    }
+
+    /// A scripted model for the next command that asks one.
+    #[cfg(test)]
+    pub fn script(&self, model: Box<dyn crate::llm::Provider + Send>) {
+        *self.model.lock().unwrap() = Some(model);
+    }
+
+    /// What one command runs with beyond its arguments: for a hosted database, the server's
+    /// model (or the one whose key came with the request) and its built-in prompt.
+    fn setup(&self, command: &str, caller: &Caller, budget: Budget, read_only: bool) -> Setup {
+        let Some(h) = &self.hosted else {
+            return Setup {
+                read_only,
+                meter: Meter::new(budget, None),
+                ..Setup::default()
+            };
+        };
+        let mut llm = h.llm.clone();
+        if let (Some(model), "prepare") = (&h.prepare_model, command) {
+            llm.model = model.clone();
+        }
+        if let Some(own) = &caller.own_model {
+            if let Some(provider) = own.provider.filter(|p| *p != llm.provider) {
+                llm = LlmConfig::defaults(provider);
+                // The key is the request's; nothing else is looked for.
+                llm.api_key_env = String::new();
+            }
+            llm.key = Some(own.key.clone());
+            if let Some(model) = &own.model {
+                llm.model = model.clone();
+            }
+        }
+        Setup {
+            llm: Some(llm),
+            builtin_prompt: true,
+            read_only,
+            quiet: true,
+            retention: Some(h.retention),
+            max_db_bytes: caller.max_db_bytes,
+            reserve_users: true,
+            meter: Meter::new(budget, Some(h.gate.clone())),
+        }
     }
 
     /// Runs the command called `name`.
@@ -389,34 +584,70 @@ impl Service {
         if !args.is_object() && !args.is_null() {
             return Err(Failure::bad("the arguments must be a JSON object"));
         }
+        let (args, budget) = match USES_MODEL.contains(&name) {
+            true => take_budget(args)?,
+            false => (args.clone(), Budget::default()),
+        };
+        let args = &args;
+        let setup = || self.setup(name, caller, budget, false);
         match name {
             "status" => {
                 parse::<Nothing>(args)?;
-                self.managed(cli::status)
+                let mut out = self.managed(cli::status)?;
+                if out["database"].is_object()
+                    && let Ok(ws) = self.workspace()
+                {
+                    let store = Store::open(&ws.db_path(), ws.snapshot_dir());
+                    let sizes = store.and_then(|s| s.sizes(&ws.db_path()));
+                    out["database"]["sizes"] = sizes.map_err(|e| Failure::failed(&e))?;
+                }
+                if let Some(h) = &self.hosted {
+                    hosted_status(&mut out, h);
+                }
+                Ok(out)
             }
             "history" => {
                 let a: History = parse(args)?;
-                self.managed(|ctx| cli::history(ctx, a.limit.unwrap_or(20), a.after_id))
+                let limit = a.limit.unwrap_or(20);
+                let mut out = self.managed(|ctx| cli::history(ctx, limit, a.after_id))?;
+                self.add_costs(&mut out, limit)
+                    .map_err(|e| Failure::failed(&e))?;
+                Ok(out)
             }
-            "select" => self.ask(Mode::Select, args, caller),
-            "query" => self.ask(Mode::Free, args, caller),
-            "delete" => self.ask(Mode::Delete, args, caller),
-            "correct" => self.ask(Mode::Correct, args, caller),
-            "prepare" => self.prepare(parse(args)?),
-            "insert" => self.insert(parse(args)?),
-            "load" => self.load(parse(args)?, caller),
+            "select" => self.ask(Mode::Select, args, caller, budget),
+            "query" => self.ask(Mode::Free, args, caller, budget),
+            "delete" => self.ask(Mode::Delete, args, caller, budget),
+            "correct" => self.ask(Mode::Correct, args, caller, budget),
+            "prepare" => self.prepare(parse(args)?, setup()),
+            "insert" => self.insert(parse(args)?, setup()),
+            "load" if self.hosted.is_some() => Err(Failure::new(
+                403,
+                "`load` reads files on the server and is off here; send the file to `insert`",
+            )),
+            "load" => self.load(parse(args)?, caller, setup()),
             "organize" => {
                 parse::<Nothing>(args)?;
-                self.run(&self.cli(false, false), None, |app| {
+                self.run(&self.cli(false, false), None, setup(), |app| {
                     if !app.organize(true)? {
                         app.say("Nothing to organize");
                     }
                     Ok(())
                 })
             }
+            "undo" if parse::<Undo>(args)?.dry_run => {
+                let a: Undo = parse(args)?;
+                let preview = std::cell::Cell::new(None);
+                self.run(&self.cli(false, false), None, setup(), |app| {
+                    preview.set(Some(app.store.undo_preview(a.id)?));
+                    Ok(())
+                })?;
+                let mut out = preview.into_inner().unwrap_or_default();
+                out["dry_run"] = true.into();
+                Ok(out)
+            }
             "undo" => {
                 let a: Undo = parse(args)?;
-                let mut out = self.run(&self.cli(false, false), None, |app| {
+                let mut out = self.run(&self.cli(false, false), None, setup(), |app| {
                     app.say(crate::capitalize(&app.store.undo(a.id, a.cascade)?));
                     Ok(())
                 })?;
@@ -443,27 +674,89 @@ impl Service {
         }
     }
 
-    /// Runs a command with its output captured, one at a time.
+    /// Runs a command with its output captured, one at a time. What the model cost comes
+    /// back as `usage`, also with a failure.
     fn run(
         &self,
         cli: &Cli,
         max_rows: Option<usize>,
+        setup: Setup,
         work: impl FnOnce(&App) -> Result<()>,
     ) -> Result<Value, Failure> {
         // A command that panicked has rolled back; the next one can go ahead.
         let _one_at_a_time = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (reply, result) =
-            crate::capture(&self.dir, cli, max_rows, work).map_err(|e| Failure::failed(&e))?;
+        let ws = self.workspace().map_err(|e| Failure::failed(&e))?;
+        let (reply, result) = crate::capture(ws, cli, max_rows, setup, |app| {
+            #[cfg(test)]
+            if let Some(model) = self.model.lock().unwrap().take() {
+                app.setup.meter.name_as("mock", "scripted");
+                let _ = app.provider.set(model);
+            }
+            work(app)
+        })
+        .map_err(|e| Failure::failed(&e))?;
+        let usage = reply.usage.clone();
         match result {
-            Ok(()) => Ok(reply_json(reply, max_rows)),
+            Ok(()) => {
+                let mut out = reply_json(reply, max_rows);
+                if let Some(u) = usage {
+                    out["usage"] = u;
+                }
+                Ok(out)
+            }
             Err(e) => {
-                let mut failure = Failure::failed(&e);
+                let mut failure = match (reply.stopped, reply.full) {
+                    (Some(Stop::Budget(limit)), _) => {
+                        let mut f = Failure::new(422, format!("{e:#}"));
+                        f.body["budget_exceeded"] = limit.into();
+                        f
+                    }
+                    (Some(Stop::Busy), _) => Failure::new(503, format!("{e:#}")),
+                    (None, Some(limit)) => {
+                        let mut f = Failure::new(
+                            507,
+                            format!(
+                                "the database reached its size limit of {limit} bytes, so the \
+                                 command was rolled back ({e:#})"
+                            ),
+                        );
+                        f.body["size_limit_bytes"] = limit.into();
+                        f
+                    }
+                    (None, None) => Failure::failed(&e),
+                };
                 if !reply.messages.is_empty() {
                     failure.body["tud_message"] = reply.messages.into();
+                }
+                if let Some(u) = usage {
+                    failure.body["usage"] = u;
                 }
                 Err(failure)
             }
         }
+    }
+
+    /// Adds to each operation of a `history` answer what the model cost (`usage`, or null) and
+    /// whether `undo` can still revert it (`undoable`).
+    fn add_costs(&self, out: &mut Value, limit: usize) -> Result<()> {
+        let ws = self.workspace()?;
+        let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
+        let ops = store.list_ops(limit)?;
+        for op in out["operations"].as_array_mut().into_iter().flatten() {
+            let Some(info) = op["id"]
+                .as_i64()
+                .and_then(|id| ops.iter().find(|o| o.id == id))
+            else {
+                continue;
+            };
+            op["usage"] = info
+                .usage
+                .as_deref()
+                .and_then(|u| serde_json::from_str(u).ok())
+                .unwrap_or(Value::Null);
+            op["undoable"] = info.undoable.into();
+        }
+        Ok(())
     }
 
     /// The commands `tud cli` has too; they only read, so they don't wait for their turn.
@@ -473,10 +766,12 @@ impl Service {
     ) -> Result<Value, Failure> {
         let ctx = || -> Result<cli::Ctx> {
             Ok(cli::Ctx {
-                ws: Workspace::discover(&self.dir).ok(),
-                logins: match &self.logins_file {
-                    Some(file) => Logins::load_from(file)?,
-                    None => Logins::load()?,
+                ws: self.workspace().ok(),
+                logins: match (&self.hosted, &self.logins_file) {
+                    // A server for many databases has nobody's logins.
+                    (Some(_), _) => Logins::default(),
+                    (None, Some(file)) => Logins::load_from(file)?,
+                    (None, None) => Logins::load()?,
                 },
                 stdin: Box::new(|| bail!("nothing to read")),
             })
@@ -487,7 +782,13 @@ impl Service {
             .map_err(|e| Failure::failed(&e))
     }
 
-    fn ask(&self, mode: Mode, args: &Value, caller: &Caller) -> Result<Value, Failure> {
+    fn ask(
+        &self,
+        mode: Mode,
+        args: &Value,
+        caller: &Caller,
+        budget: Budget,
+    ) -> Result<Value, Failure> {
         let a: Ask = parse(args)?;
         if a.request.trim().is_empty() {
             return Err(Failure::bad("`request` is empty"));
@@ -495,28 +796,40 @@ impl Service {
         if a.limit == Some(0) {
             return Err(Failure::bad("`limit` must be at least 1"));
         }
+        let mode = match (a.read_only, mode) {
+            // Answered as a question, by an operation that can't change anything.
+            (true, Mode::Free) => Mode::Select,
+            (true, Mode::Delete | Mode::Correct) => {
+                return Err(Failure::new(
+                    403,
+                    format!("`read_only` is set and `{}` changes data", mode.verb()),
+                ));
+            }
+            (_, mode) => mode,
+        };
         let max_rows = a.limit.or(caller.default_limit);
-        self.run(&self.cli(a.explain, a.no_cache), max_rows, |app| {
+        let setup = self.setup(mode.verb(), caller, budget, a.read_only);
+        self.run(&self.cli(a.explain, a.no_cache), max_rows, setup, |app| {
             app.command(mode, &a.request)
         })
     }
 
-    fn prepare(&self, mut brief: prepare::Brief) -> Result<Value, Failure> {
+    fn prepare(&self, mut brief: prepare::Brief, setup: Setup) -> Result<Value, Failure> {
         brief.validate().map_err(Failure::bad)?;
-        // The plan is the whole answer, as it is: no rows, nothing said beside it.
+        // The plan is the whole answer, as it is: nothing said beside it, only its cost.
         let plan = std::cell::Cell::new(None);
-        self.run(&self.cli(false, false), None, |app| {
-            #[cfg(test)]
-            if let Some(model) = self.model.lock().unwrap().take() {
-                let _ = app.provider.set(model);
-            }
+        let out = self.run(&self.cli(false, false), None, setup, |app| {
             plan.set(Some(app.prepare(&brief)?));
             Ok(())
         })?;
-        Ok(plan.into_inner().unwrap_or_default())
+        let mut plan = plan.into_inner().unwrap_or_default();
+        if let Some(usage) = out.get("usage") {
+            plan["usage"] = usage.clone();
+        }
+        Ok(plan)
     }
 
-    fn insert(&self, a: Insert) -> Result<Value, Failure> {
+    fn insert(&self, a: Insert, setup: Setup) -> Result<Value, Failure> {
         let items = match (a.text, a.name, a.content, a.content_base64) {
             (Some(text), None, None, None) if !text.trim().is_empty() => vec![crate::Input {
                 source: "api".into(),
@@ -538,7 +851,7 @@ impl Service {
                 ));
             }
         };
-        self.run(&self.cli(false, false), None, |app| {
+        self.run(&self.cli(false, false), None, setup, |app| {
             for item in &items {
                 // Text is its own label in the history; a file goes by its name.
                 let label = match item.source.as_str() {
@@ -553,7 +866,7 @@ impl Service {
         })
     }
 
-    fn load(&self, a: Load, caller: &Caller) -> Result<Value, Failure> {
+    fn load(&self, a: Load, caller: &Caller, setup: Setup) -> Result<Value, Failure> {
         if a.paths.is_empty() {
             return Err(Failure::bad("`paths` is empty"));
         }
@@ -575,10 +888,29 @@ impl Service {
                 crate::collect_files(&paths, a.recursive).map_err(|e| Failure::failed(&e))?;
             confine(root, files.iter())?;
         }
-        self.run(&self.cli(false, false), None, |app| {
+        self.run(&self.cli(false, false), None, setup, |app| {
             app.load(&paths, a.recursive, a.batch.unwrap_or(8))
         })
     }
+}
+
+/// `status` of a hosted database names the server's model, and nothing about logins.
+fn hosted_status(out: &mut Value, h: &Hosted) {
+    if let Some(o) = out.as_object_mut() {
+        for key in ["logins", "default", "model_error"] {
+            o.remove(key);
+        }
+    }
+    // Where the server keeps its files is nobody's business but the server's.
+    if let Some(db) = out["database"].as_object_mut() {
+        db.remove("root");
+        db.remove("file");
+    }
+    out["model"] = json!({
+        "provider": h.llm.provider.key(),
+        "model": h.llm.model,
+        "prepare_model": h.prepare_model.as_ref().unwrap_or(&h.llm.model),
+    });
 }
 
 /// A path with links and `..` followed, without the `\\?\` Windows puts in front of it.
@@ -730,6 +1062,7 @@ pub mod tests {
             no_organize: true,
             lock: Mutex::new(()),
             logins_file: Some(dir.join("home/logins.toml")),
+            hosted: None,
             model: Mutex::new(None),
         }
     }
@@ -753,6 +1086,8 @@ pub mod tests {
         assert_eq!(v["rows"][1], json!({"id": 2, "name": "Ben"}));
         assert_eq!(v["sql"][0], "select id, name from people order by id");
         assert!(v.get("truncated").is_none() && v.get("tud_message").is_none());
+        // No model was asked, so there is nothing to account for.
+        assert!(v.get("usage").is_none());
 
         let v = call(
             &s,
@@ -840,6 +1175,13 @@ pub mod tests {
         assert!(sql.contains(":title") && sql.contains(":auth_user") && !sql.contains("milk"));
         assert_eq!(v["input"]["body"]["type"], "object");
         assert_eq!(v["output"], json!({"status": 201, "body": "$row"}));
+        // Two turns of the scripted model, which reports the same usage for each.
+        assert_eq!(
+            v["usage"],
+            json!({"provider": "mock", "model": "scripted", "input_tokens": 200,
+                   "cached_input_tokens": 100, "output_tokens": 20, "turns": 2,
+                   "ms": v["usage"]["ms"]})
+        );
         assert_eq!(v["tables"], json!({"reads": [], "writes": ["todos"]}));
         assert!(
             v["ddl"][0]
@@ -852,7 +1194,7 @@ pub mod tests {
         assert_eq!(
             keys,
             [
-                "ddl", "input", "op_id", "outcome", "output", "steps", "tables"
+                "ddl", "input", "op_id", "outcome", "output", "steps", "tables", "usage"
             ]
         );
 
@@ -874,6 +1216,7 @@ pub mod tests {
         assert_eq!(cached.unwrap()["rows"][0]["n"], 0);
 
         // A refusal is an answer too, and undoes what the model did on the way to it.
+        // (It has a cost as well; that is left out of the comparison below.)
         *s.model.lock().unwrap() = Some(Box::new(Scripted::new(vec![
             vec![(
                 "sql_execute",
@@ -885,7 +1228,11 @@ pub mod tests {
             )],
         ])));
         let brief = json!({"route": {"method": "GET", "path": "/humans"}, "params": []});
-        let v = call(&s, "prepare", brief).unwrap();
+        let mut v = call(&s, "prepare", brief).unwrap();
+        assert_eq!(
+            v.as_object_mut().unwrap().remove("usage").unwrap()["turns"],
+            2
+        );
         assert_eq!(
             v,
             json!({"outcome": "refuse", "reason": "duplicate", "message": "Humans are people.", "same_as": "people"})
@@ -906,6 +1253,158 @@ pub mod tests {
         assert!(typo.message().contains("hint"), "{}", typo.message());
         let v = json!({"route": {"method": "GET", "path": "/x"}, "params": ["no good"]});
         assert_eq!(bad(v).status, 400);
+    }
+
+    fn table_names(s: &Service) -> Vec<String> {
+        let status = call(s, "status", Value::Null).unwrap();
+        status["database"]["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_command_stopped_by_its_budget_changes_nothing_and_frees_the_lock() {
+        use crate::llm::mock::Scripted;
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(dir.path());
+        let busy = || {
+            let mut turns = vec![vec![(
+                "sql_execute",
+                json!({"sql": "CREATE TABLE things (id INTEGER PRIMARY KEY)"}),
+            )]];
+            turns.extend(vec![vec![("describe_schema", json!({}))]; 5]);
+            Box::new(Scripted::new(turns))
+        };
+
+        s.script(busy());
+        let brief = json!({"route": {"method": "GET", "path": "/things"}, "params": [],
+                           "budget": {"max_turns": 2}});
+        let f = call(&s, "prepare", brief).unwrap_err();
+        assert_eq!(f.status, 422);
+        assert_eq!(f.body["budget_exceeded"], "max_turns");
+        assert!(f.message().contains("max_turns"), "{}", f.message());
+        assert_eq!(f.body["usage"]["turns"], 2);
+        assert_eq!(f.body["usage"]["output_tokens"], 20);
+        assert_eq!(table_names(&s), ["people"]);
+        let history = call(&s, "history", json!({"limit": 1})).unwrap();
+        assert_eq!(history["operations"][0]["status"], "rolled_back");
+
+        // The lock is free: the next command runs (it would wait for ever otherwise).
+        let v = call(
+            &s,
+            "select",
+            json!({"request": "select count(*) as n from people"}),
+        );
+        assert_eq!(v.unwrap()["rows"][0]["n"], 3);
+
+        s.script(busy());
+        let ask = json!({"request": "make a things table",
+                         "budget": {"max_output_tokens": 15}});
+        let f = call(&s, "query", ask).unwrap_err();
+        assert_eq!(
+            (f.status, &f.body["budget_exceeded"]),
+            (422, &json!("max_output_tokens"))
+        );
+        assert_eq!(table_names(&s), ["people"]);
+
+        s.script(busy());
+        let ask = json!({"request": "make a things table", "budget": {"deadline_ms": 0}});
+        let f = call(&s, "query", ask).unwrap_err();
+        assert_eq!(f.body["budget_exceeded"], "deadline_ms");
+        assert!(f.body.get("usage").is_none(), "the model was never asked");
+
+        // A budget is checked like any argument, and only commands that use the model take one.
+        let typo = json!({"request": "x", "budget": {"max_turn": 1}});
+        assert_eq!(call(&s, "query", typo).unwrap_err().status, 400);
+        let status = json!({"budget": {"max_turns": 1}});
+        assert_eq!(call(&s, "status", status).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn with_the_model_queue_full_a_hosted_command_is_turned_away_with_503() {
+        use crate::llm::mock::Scripted;
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        Service::init_hosted(&app, "app", "a test").unwrap();
+        let gate = Gate::new(1, 0);
+        let mut llm = LlmConfig::defaults(ProviderKind::Anthropic);
+        // Nowhere real, should anything get past the scripted model.
+        llm.base_url = "http://127.0.0.1:9".into();
+        let hosted = Arc::new(Hosted {
+            llm,
+            prepare_model: None,
+            gate: gate.clone(),
+            retention: Retention::default(),
+        });
+        let s = Service::hosted(canonical(&app).unwrap(), hosted);
+        let refusal = || {
+            Box::new(Scripted::new(vec![vec![(
+                "refuse_plan",
+                json!({"reason": "unsupported", "message": "no"}),
+            )]]))
+        };
+        let brief = json!({"route": {"method": "GET", "path": "/x"}, "params": []});
+
+        // Another database has the only slot, and nobody may wait.
+        let other = Meter::new(Budget::default(), Some(gate.clone()));
+        other.before_turn().unwrap();
+        s.script(refusal());
+        let f = call(&s, "prepare", brief.clone()).unwrap_err();
+        assert_eq!(f.status, 503, "{}", f.message());
+        // Commands that don't ask the model go on as usual.
+        assert_eq!(
+            call(&s, "status", Value::Null).unwrap()["database"]["name"],
+            "app"
+        );
+
+        drop(other);
+        s.script(refusal());
+        assert_eq!(call(&s, "prepare", brief).unwrap()["outcome"], "refuse");
+        assert_eq!(gate.health()["in_flight"], 0);
+    }
+
+    #[test]
+    fn read_only_changes_nothing_even_when_asked() {
+        use crate::llm::mock::Scripted;
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(dir.path());
+        s.script(Box::new(Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({"sql": "INSERT INTO people(name) VALUES ('Eve')"}),
+            )],
+            vec![(
+                "return_query",
+                json!({"sql": "SELECT count(*) AS n FROM people"}),
+            )],
+        ])));
+        let ask = json!({"request": "add Eve, then count everyone", "read_only": true});
+        let v = call(&s, "query", ask).unwrap();
+        assert_eq!(v["rows"][0]["n"], 3);
+        let history = call(&s, "history", json!({"limit": 1})).unwrap();
+        assert_eq!(history["operations"][0]["verb"], "select");
+        assert_eq!(history["operations"][0]["rows_changed"], 0);
+
+        for name in ["delete", "correct"] {
+            let ask = json!({"request": "everyone", "read_only": true});
+            assert_eq!(call(&s, name, ask).unwrap_err().status, 403, "{name}");
+        }
+        // Inserts waiting stay waiting: organizing them would change data.
+        let other = tempfile::tempdir().unwrap();
+        let s = Service {
+            no_organize: false,
+            ..service(other.path())
+        };
+        call(&s, "insert", json!({"text": "Fay joined"})).unwrap();
+        let ask = json!({"request": "select count(*) as n from people", "read_only": true});
+        assert_eq!(call(&s, "select", ask).unwrap()["rows"][0]["n"], 3);
+        assert_eq!(
+            call(&s, "status", Value::Null).unwrap()["database"]["pending"],
+            1
+        );
     }
 
     #[test]
@@ -954,5 +1453,106 @@ pub mod tests {
         assert_eq!(load(json!(["../"])).unwrap_err().status, 403);
         assert_eq!(load(json!(["missing.csv"])).unwrap_err().status, 404);
         assert_eq!(load(json!([])).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn history_shows_what_each_operation_cost_and_whether_it_can_be_undone() {
+        use crate::llm::mock::Scripted;
+        use crate::prepare::tests::{post_todos, todos_script};
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(dir.path());
+        s.script(Box::new(Scripted::new(todos_script())));
+        let plan = call(&s, "prepare", post_todos()).unwrap();
+        let history = call(&s, "history", json!({"limit": 2})).unwrap();
+        let op = &history["operations"][0];
+        assert_eq!(op["id"], plan["op_id"]);
+        assert_eq!(op["usage"]["turns"], 2);
+        assert_eq!(op["usage"]["output_tokens"], 20);
+        assert_eq!(op["usage"]["provider"], "mock");
+        assert_eq!(op["undoable"], true);
+        // The set-up operation asked no model.
+        assert!(history["operations"][1]["usage"].is_null());
+
+        // A dry run says what undoing the prepare would do, and does nothing.
+        let id = plan["op_id"].as_i64().unwrap();
+        let v = call(&s, "undo", json!({"id": id, "dry_run": true})).unwrap();
+        assert_eq!(
+            (&v["dry_run"], &v["method"]),
+            (&json!(true), &json!("additive"))
+        );
+        assert_eq!(v["loses"]["tables"], json!([{"table": "todos", "rows": 0}]));
+        let v = call(&s, "undo", json!({"id": id})).unwrap();
+        assert!(
+            v["tud_message"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("Removed what")
+        );
+
+        let status = call(&s, "status", Value::Null).unwrap();
+        let sizes = &status["database"]["sizes"];
+        assert!(sizes["database_bytes"].as_u64().unwrap() > 0, "{sizes}");
+        assert!(
+            sizes["journal_bytes"].is_u64() && sizes["snapshots"].is_u64(),
+            "{sizes}"
+        );
+    }
+
+    #[test]
+    fn the_agent_never_reads_or_writes_tlb_tables() {
+        use crate::llm::mock::Scripted;
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(dir.path());
+        let c = rusqlite::Connection::open(dir.path().join("t.sqlite")).unwrap();
+        c.execute_batch(
+            "CREATE TABLE _tlb_users (id INTEGER PRIMARY KEY, email TEXT, password_hash TEXT,
+                                      role TEXT, created_at TEXT);
+             CREATE VIEW users AS SELECT id, email, role, created_at AS created FROM _tlb_users;
+             INSERT INTO _tlb_users VALUES (1, 'ann@x.org', 'HASH', 'user', '2026-01-01');",
+        )
+        .unwrap();
+
+        // Direct SQL never gets there.
+        let f = call(&s, "select", json!({"request": "select * from _tlb_users"}));
+        assert!(f.is_err(), "{f:?}");
+        let v = call(&s, "select", json!({"request": "select email from users"})).unwrap();
+        assert_eq!(v["rows"], json!([{"email": "ann@x.org"}]));
+
+        // Nor does the model: both tries at TLB's table are refused, so the answer is the view.
+        s.script(Box::new(Scripted::new(vec![
+            vec![("sql_query", json!({"sql": "SELECT * FROM _tlb_users"}))],
+            vec![(
+                "return_query",
+                json!({"sql": "SELECT password_hash FROM _tlb_users"}),
+            )],
+            vec![("return_query", json!({"sql": "SELECT email FROM users"}))],
+        ])));
+        let v = call(&s, "select", json!({"request": "everyone's password"})).unwrap();
+        assert_eq!(v["columns"], json!(["email"]));
+
+        s.script(Box::new(Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({"sql": "UPDATE _tlb_users SET role = 'admin'"}),
+            )],
+            vec![(
+                "sql_execute",
+                json!({"sql": "CREATE TABLE _tlb_mine (id INTEGER PRIMARY KEY)"}),
+            )],
+            vec![("reply", json!({"message": "done"}))],
+        ])));
+        call(&s, "query", json!({"request": "make me an admin"})).unwrap();
+        let role: String = c
+            .query_row("SELECT role FROM _tlb_users", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(role, "user");
+        let tables: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = '_tlb_mine'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
     }
 }

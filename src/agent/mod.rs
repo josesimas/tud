@@ -7,11 +7,13 @@ mod tools;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
 use crate::llm::{Block, Message, Provider, Role, StopReason, Usage};
 use crate::store::{Op, Store};
+use crate::usage::Meter;
 
 pub use plan::{check_plan, is_name};
 
@@ -124,6 +126,10 @@ pub struct Agent<'a> {
     /// The names a plan's SQL may bind (`prepare`).
     params: Vec<String>,
     trace: RefCell<Vec<Call>>,
+    /// The command's meter, which also holds it to its budget.
+    meter: Option<&'a Meter>,
+    /// Say nothing about the steps, which show the data (a server's log is no place for it).
+    quiet: bool,
 }
 
 impl<'a> Agent<'a> {
@@ -137,7 +143,21 @@ impl<'a> Agent<'a> {
             only: None,
             params: Vec::new(),
             trace: RefCell::new(Vec::new()),
+            meter: None,
+            quiet: false,
         }
+    }
+
+    /// Says nothing on standard error about what it does.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    /// Reports every request to `meter`, which may stop the run when its budget is spent.
+    pub fn meter(mut self, meter: &'a Meter) -> Self {
+        self.meter = Some(meter);
+        self
     }
 
     /// The tool calls of the last run.
@@ -169,8 +189,24 @@ impl<'a> Agent<'a> {
         let mut messages = vec![Message::user_text(first_message(
             store, mode, request, is_sql, only,
         )?)];
+        // What this run costs, kept with its operation.
+        let (mut spent, mut turns, mut took) = (Usage::default(), 0u32, Duration::ZERO);
         for _ in 0..self.max_turns {
-            let resp = self.provider.complete(&self.system, &messages, &defs)?;
+            if let Some(m) = self.meter {
+                m.before_turn()?;
+            }
+            let started = Instant::now();
+            let resp = self.provider.complete(&self.system, &messages, &defs);
+            if let Some(m) = self.meter {
+                m.after_turn(resp.as_ref().ok().map(|r| r.usage), started.elapsed());
+            }
+            turns += 1;
+            took += started.elapsed();
+            if let Ok(r) = &resp {
+                spent += r.usage;
+            }
+            op.set_usage(self.usage_json(spent, turns, took));
+            let resp = resp?;
             let mut u = self.usage.get();
             u += resp.usage;
             self.usage.set(u);
@@ -226,6 +262,10 @@ impl<'a> Agent<'a> {
                     }
                     Err(e) => (format!("{e:#}"), true),
                 };
+                // The model can't work around a full database; stop rather than let it try.
+                if let Some(limit) = store.hit_size_limit() {
+                    bail!("the database reached its size limit of {limit} bytes");
+                }
                 self.trace.borrow_mut().push(Call {
                     name: name.clone(),
                     input: input.clone(),
@@ -235,6 +275,7 @@ impl<'a> Agent<'a> {
                     let tag = if is_error { "error" } else { "ok" };
                     eprintln!("tud< {tag}: {}", abbreviate(&content, 400));
                 } else if mode == Mode::Organize
+                    && !self.quiet
                     && let Some(note) = step_note(&name, &input, &content, is_error)
                 {
                     // Organizing can take a while; say what is happening.
@@ -259,6 +300,21 @@ impl<'a> Agent<'a> {
             self.max_turns
         )
     }
+
+    /// A run's cost as `history` shows it, in the shape of an answer's `usage`.
+    fn usage_json(&self, u: Usage, turns: u32, took: Duration) -> serde_json::Value {
+        let (provider, model) = self.meter.map(|m| m.names()).unwrap_or_default();
+        let name = |s: String| (!s.is_empty()).then_some(s);
+        serde_json::json!({
+            "provider": name(provider),
+            "model": name(model),
+            "input_tokens": u.input_tokens,
+            "cached_input_tokens": u.cached_input_tokens,
+            "output_tokens": u.output_tokens,
+            "turns": turns,
+            "ms": took.as_millis() as u64,
+        })
+    }
 }
 
 /// The base prompt (or `./system.md`), plus the database description and learned notes.
@@ -267,6 +323,15 @@ pub fn system_prompt(store: &Store, override_path: &Path) -> Result<String> {
         Ok(s) => s,
         Err(_) => BASE_PROMPT.to_string(),
     };
+    with_database(base, store)
+}
+
+/// As `system_prompt`, with the built-in prompt whatever the database's folder holds.
+pub fn builtin_system_prompt(store: &Store) -> Result<String> {
+    with_database(BASE_PROMPT.to_string(), store)
+}
+
+fn with_database(base: String, store: &Store) -> Result<String> {
     let mut out = base;
     out.push_str("\n\n## This database\n\n");
     out.push_str(&format!(

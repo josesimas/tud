@@ -1,21 +1,29 @@
 //! `tud serve`: the database over HTTP. Each command is a path (`POST /select`) that takes a
 //! JSON object and answers with one; MCP is at `/mcp`. Every request needs the token.
 //!
+//! `tud serve --root <dir>` serves every database under a folder instead, one per subfolder,
+//! at `/db/<folder>/<command>`, with the model given to the server.
+//!
 //! There is no TLS here: beyond this machine, put it behind a proxy that has it.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::config::Workspace;
+use crate::config::{CONFIG_FILE, LlmConfig, ProviderKind, TUD_DIR, Workspace};
 use crate::mcp;
-use crate::service::{Caller, Failure, Service, TOOLS, tool};
+use crate::service::{Caller, Failure, Hosted, OwnModel, Service, TOOLS, Tool, canonical, tool};
+use crate::store::Retention;
+use crate::usage::Gate;
 
 pub const DEFAULT_PORT: u16 = 7883;
 
@@ -23,8 +31,11 @@ pub const DEFAULT_PORT: u16 = 7883;
 /// there so `status`, `history` and a wrong token don't wait behind a slow one.
 const WORKERS: usize = 4;
 
-/// The largest request body read (files arrive in them).
-const MAX_BODY: usize = 256 << 20;
+/// With `--root`, each request has a thread of its own, up to this many at once.
+const MAX_REQUESTS: usize = 256;
+
+/// What a client is told to wait, in seconds, when the server is too busy.
+const RETRY_AFTER: &str = "10";
 
 struct State {
     service: Service,
@@ -32,13 +43,15 @@ struct State {
     /// The API gives every row unless asked otherwise; an agent is given fewer.
     api: Caller,
     mcp: Caller,
+    /// The largest request body read (files arrive in them).
+    max_body: usize,
 }
 
-/// What goes back: a status, a JSON body if there is one, and an extra header for some refusals.
+/// What goes back: a status, a JSON body if there is one, and extra headers for some answers.
 struct Answer {
     status: u16,
     body: Option<Value>,
-    header: Option<(&'static str, &'static str)>,
+    headers: Vec<(&'static str, String)>,
 }
 
 impl Answer {
@@ -46,7 +59,7 @@ impl Answer {
         Answer {
             status,
             body: Some(body),
-            header: None,
+            headers: Vec::new(),
         }
     }
 
@@ -54,15 +67,140 @@ impl Answer {
         Answer::json(status, json!({ "error": message.into() }))
     }
 
-    fn with(mut self, name: &'static str, value: &'static str) -> Answer {
-        self.header = Some((name, value));
+    fn with(mut self, name: &'static str, value: impl Into<String>) -> Answer {
+        self.headers.push((name, value.into()));
         self
     }
 }
 
 impl From<Failure> for Answer {
     fn from(f: Failure) -> Answer {
-        Answer::json(f.status, f.body)
+        let answer = Answer::json(f.status, f.body);
+        match f.status {
+            503 => answer.with("Retry-After", RETRY_AFTER),
+            _ => answer,
+        }
+    }
+}
+
+/// What `tud serve --root` takes besides the folder: the model every database uses, and the
+/// limits on model work. Ignored without `--root`.
+#[derive(clap::Args)]
+pub struct Hosting {
+    /// With --root: the model provider for every database.
+    #[arg(long, value_enum, env = "TUD_PROVIDER")]
+    provider: Option<ProviderKind>,
+    /// With --root: the model (default: the provider's usual one).
+    #[arg(long, env = "TUD_MODEL")]
+    model: Option<String>,
+    /// With --root: the model for `prepare` (default: --model).
+    #[arg(long, env = "TUD_PREPARE_MODEL")]
+    prepare_model: Option<String>,
+    /// With --root: the provider's address (default: its usual one).
+    #[arg(long)]
+    base_url: Option<String>,
+    /// With --root: the environment variable holding the model key (default: the provider's
+    /// usual one, such as ANTHROPIC_API_KEY).
+    #[arg(long)]
+    api_key_env: Option<String>,
+    /// With --root: a file holding the model key, instead of the environment.
+    #[arg(long, conflicts_with = "api_key_env")]
+    api_key_file: Option<PathBuf>,
+    /// With --root: how many commands may talk to the model at once, across all databases.
+    #[arg(long, default_value_t = 16)]
+    model_slots: usize,
+    /// With --root: how many more may wait for their turn; past that, 503 and Retry-After.
+    #[arg(long, default_value_t = 32)]
+    model_queue: usize,
+    /// With --root: seconds without a request after which a database is let go.
+    #[arg(long, default_value_t = 600)]
+    idle_secs: u64,
+    /// With --root: snapshots kept per database, the newest (0: no limit).
+    #[arg(long, default_value_t = 3)]
+    keep_snapshots: usize,
+    /// With --root: days a snapshot is kept (0: no limit).
+    #[arg(long, default_value_t = 3)]
+    snapshot_days: u32,
+    /// With --root: a database larger than this many megabytes isn't snapshotted; a schema
+    /// change to it can then be undone only if it was additive (0: no limit).
+    #[arg(long, default_value_t = 256)]
+    max_snapshot_mb: u64,
+    /// With --root: days the journal keeps what an operation changed; after that it stays in
+    /// the history but can't be undone (0: no limit).
+    #[arg(long, default_value_t = 30)]
+    journal_days: u32,
+    /// With --root: megabytes of journal kept per database, the newest (0: no limit).
+    #[arg(long, default_value_t = 64)]
+    journal_mb: u64,
+}
+
+impl Hosting {
+    /// The server's model, with its key read now. The user's logins, keychain and `~/.tud`
+    /// are never looked at.
+    fn hosted(&self) -> Result<Hosted> {
+        let provider = self.provider.unwrap_or_default();
+        let mut llm = LlmConfig::defaults(provider);
+        if let Some(model) = &self.model {
+            llm.model = model.clone();
+        }
+        if let Some(url) = &self.base_url {
+            llm.base_url = url.clone();
+        }
+        let env = self.api_key_env.clone().unwrap_or(llm.api_key_env.clone());
+        let key = match &self.api_key_file {
+            Some(file) => std::fs::read_to_string(file)
+                .with_context(|| format!("reading the model key from {}", file.display()))?
+                .trim()
+                .to_string(),
+            None => std::env::var(&env).unwrap_or_default(),
+        };
+        if key.is_empty() && provider.requires_key() {
+            bail!("no model key: set {env}, or give --api-key-env or --api-key-file");
+        }
+        llm.key = Some(key);
+        llm.api_key_env = String::new();
+        Ok(Hosted {
+            llm,
+            prepare_model: self.prepare_model.clone(),
+            gate: Gate::new(self.model_slots, self.model_queue),
+            retention: Retention {
+                keep_snapshots: self.keep_snapshots,
+                snapshot_days: self.snapshot_days,
+                max_snapshot_bytes: self.max_snapshot_mb << 20,
+                journal_days: self.journal_days,
+                journal_bytes: self.journal_mb << 20,
+            },
+        })
+    }
+}
+
+/// The token clients must send: the one given, or a new one (and whether it is new).
+fn token_or_new(token: Option<String>) -> Result<(String, bool)> {
+    let given = token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    Ok(match given {
+        Some(t) => (t, false),
+        None => (new_token()?, true),
+    })
+}
+
+fn listen(host: &str, port: u16) -> Result<(Server, String)> {
+    let server =
+        Server::http((host, port)).map_err(|e| anyhow!("can't listen on {host}:{port}: {e}"))?;
+    let at = server
+        .server_addr()
+        .to_ip()
+        .map_or_else(|| format!("{host}:{port}"), |a| a.to_string());
+    Ok((server, at))
+}
+
+fn warn_if_open(host: &str) {
+    if !is_local_host(host) {
+        eprintln!(
+            "tud: warning: {host} can be reached from other machines and this is plain HTTP; \
+             anyone with the token can read, change and delete the data and spend on the model"
+        );
     }
 }
 
@@ -73,26 +211,15 @@ pub fn run(
     port: u16,
     token: Option<String>,
     files: Option<PathBuf>,
+    max_body: usize,
 ) -> Result<()> {
     let ws = Workspace::discover(service.dir())?;
     let name = service.database()?;
     let files = files.unwrap_or_else(|| ws.root.clone());
-    let files = crate::service::canonical(&files)
-        .with_context(|| format!("no folder named {}", files.display()))?;
-    let given = token
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    let made_up = given.is_none();
-    let token = match given {
-        Some(t) => t,
-        None => new_token()?,
-    };
-    let server =
-        Server::http((host, port)).map_err(|e| anyhow!("can't listen on {host}:{port}: {e}"))?;
-    let at = server
-        .server_addr()
-        .to_ip()
-        .map_or_else(|| format!("{host}:{port}"), |a| a.to_string());
+    let files =
+        canonical(&files).with_context(|| format!("no folder named {}", files.display()))?;
+    let (token, made_up) = token_or_new(token)?;
+    let (server, at) = listen(host, port)?;
 
     eprintln!("tud: serving database {name} at http://{at} (MCP at http://{at}/mcp)");
     eprintln!("tud: `load` reads files from {}", files.display());
@@ -100,12 +227,7 @@ pub fn run(
         eprintln!("tud: token for this run (--token or TUD_TOKEN sets your own): {token}");
     }
     eprintln!("tud: try  curl -H \"Authorization: Bearer $TUD_TOKEN\" http://{at}/status");
-    if !is_local_host(host) {
-        eprintln!(
-            "tud: warning: {host} can be reached from other machines and this is plain HTTP; \
-             anyone with the token can read, change and delete the data and spend on the model"
-        );
-    }
+    warn_if_open(host);
 
     let state = Arc::new(State {
         service,
@@ -113,11 +235,16 @@ pub fn run(
         api: Caller {
             files: Some(files.clone()),
             default_limit: None,
+            own_model: None,
+            max_db_bytes: None,
         },
         mcp: Caller {
             files: Some(files),
             default_limit: Some(mcp::ROW_LIMIT),
+            own_model: None,
+            max_db_bytes: None,
         },
+        max_body,
     });
     let server = Arc::new(server);
     let workers: Vec<_> = (0..WORKERS)
@@ -149,24 +276,36 @@ fn serve(server: &Server, state: &State) {
         // A panic in one request mustn't take the server down with it.
         let answer = catch_unwind(AssertUnwindSafe(|| state.answer(&mut request)))
             .unwrap_or_else(|_| Answer::error(500, "tud failed unexpectedly"));
-        eprintln!(
+        log(format!(
             "tud: {line} -> {} ({})",
             answer.status,
             crate::progress::duration(started.elapsed())
-        );
-        let mut response = match &answer.body {
-            Some(body) => Response::from_string(format!("{body:#}\n")).with_header(
-                Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
-            ),
-            None => Response::from_string(""),
-        }
-        .with_status_code(answer.status);
-        if let Some((name, value)) = answer.header {
-            response.add_header(Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap());
-        }
-        // The client may have gone; nothing to do about that.
-        let _ = request.respond(response);
+        ));
+        respond(request, &answer);
     }
+}
+
+fn respond(request: Request, answer: &Answer) {
+    let mut response = match &answer.body {
+        Some(body) => Response::from_string(format!("{body:#}\n")).with_header(
+            Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
+        ),
+        None => Response::from_string(""),
+    }
+    .with_status_code(answer.status);
+    for (name, value) in &answer.headers {
+        response.add_header(Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap());
+    }
+    // The client may have gone; nothing to do about that.
+    let _ = request.respond(response);
+}
+
+/// Writes a line to the server's log (standard error). Never with a request's text, a sample
+/// or a key.
+fn log(line: String) {
+    #[cfg(test)]
+    tests::LOG.lock().unwrap().push(line.clone());
+    eprintln!("{line}");
 }
 
 impl State {
@@ -177,21 +316,24 @@ impl State {
         {
             return Answer::error(403, format!("requests from {origin} aren't accepted"));
         }
-        let sent = header(request, "Authorization");
-        let sent = sent.as_deref().and_then(bearer);
-        if !sent.is_some_and(|t| same(t, &self.token)) {
-            return Answer::error(
-                401,
-                "send the server's token as `Authorization: Bearer <token>`",
-            )
-            .with("WWW-Authenticate", "Bearer");
-        }
-
         let url = request.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let name = path.trim_matches('/');
         let get = *request.method() == Method::Get;
         let post = *request.method() == Method::Post;
+        if path == "/health" {
+            return match get {
+                true => Answer::json(
+                    200,
+                    json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
+                ),
+                false => Answer::error(405, "use GET").with("Allow", "GET"),
+            };
+        }
+        if let Some(refused) = check_token(request, &self.token) {
+            return refused;
+        }
+
+        let name = path.trim_matches('/');
         if name.is_empty() {
             return match get {
                 true => self.index(),
@@ -203,7 +345,7 @@ impl State {
             if !post {
                 return Answer::error(405, "MCP messages are sent with POST").with("Allow", "POST");
             }
-            let message = match body(request) {
+            let message = match body(request, self.max_body) {
                 Ok(b) => b,
                 Err(a) => return a,
             };
@@ -212,28 +354,16 @@ impl State {
                 None => Answer {
                     status: 202,
                     body: None,
-                    header: None,
+                    headers: Vec::new(),
                 },
             };
         }
         let Some(tool) = tool(name) else {
             return Answer::error(404, format!("no command at /{name}; GET / lists them"));
         };
-        let args = if get && tool.read_only {
-            query_args(query)
-        } else if post {
-            match body(request) {
-                Ok(b) if b.trim().is_empty() => json!({}),
-                Ok(b) => match serde_json::from_str(&b) {
-                    Ok(v) => v,
-                    Err(e) => return Answer::error(400, format!("the body isn't JSON: {e}")),
-                },
-                Err(a) => return a,
-            }
-        } else if tool.read_only {
-            return Answer::error(405, "use GET or POST").with("Allow", "GET, POST");
-        } else {
-            return Answer::error(405, "use POST").with("Allow", "POST");
+        let args = match arguments(request, tool, query, self.max_body) {
+            Ok(a) => a,
+            Err(a) => return a,
         };
         match self.service.call(tool.name, &args, &self.api) {
             Ok(value) => Answer::json(200, value),
@@ -243,17 +373,7 @@ impl State {
 
     /// What is served here and how to call it.
     fn index(&self) -> Answer {
-        let commands: Vec<Value> = TOOLS
-            .iter()
-            .map(|t| {
-                json!({
-                    "path": format!("/{}", t.name),
-                    "methods": if t.read_only { json!(["GET", "POST"]) } else { json!(["POST"]) },
-                    "description": t.description,
-                    "arguments": (t.schema)(),
-                })
-            })
-            .collect();
+        let commands: Vec<Value> = TOOLS.iter().map(|t| describe(t, "")).collect();
         Answer::json(
             200,
             json!({
@@ -264,6 +384,438 @@ impl State {
                 "mcp": "/mcp",
             }),
         )
+    }
+}
+
+fn describe(t: &Tool, prefix: &str) -> Value {
+    json!({
+        "path": format!("{prefix}/{}", t.name),
+        "methods": if t.read_only { json!(["GET", "POST"]) } else { json!(["POST"]) },
+        "description": t.description,
+        "arguments": (t.schema)(),
+    })
+}
+
+/// A refusal if the request doesn't carry the token.
+fn check_token(request: &Request, token: &str) -> Option<Answer> {
+    let sent = header(request, "Authorization");
+    let sent = sent.as_deref().and_then(bearer);
+    match sent.is_some_and(|t| same(t, token)) {
+        true => None,
+        false => Some(
+            Answer::error(
+                401,
+                "send the server's token as `Authorization: Bearer <token>`",
+            )
+            .with("WWW-Authenticate", "Bearer"),
+        ),
+    }
+}
+
+/// A command's arguments: the query string of a GET (for commands that only read), or the
+/// JSON body of a POST.
+fn arguments(
+    request: &mut Request,
+    tool: &Tool,
+    query: &str,
+    max_body: usize,
+) -> Result<Value, Answer> {
+    let get = *request.method() == Method::Get;
+    let post = *request.method() == Method::Post;
+    if get && tool.read_only {
+        Ok(query_args(query))
+    } else if post {
+        match body(request, max_body)? {
+            b if b.trim().is_empty() => Ok(json!({})),
+            b => serde_json::from_str(&b)
+                .map_err(|e| Answer::error(400, format!("the body isn't JSON: {e}"))),
+        }
+    } else if tool.read_only {
+        Err(Answer::error(405, "use GET or POST").with("Allow", "GET, POST"))
+    } else {
+        Err(Answer::error(405, "use POST").with("Allow", "POST"))
+    }
+}
+
+// ------------------------------------------------------------------ many databases
+
+/// The databases under the root folder, each opened on first use and let go after a while
+/// without requests. Each has its own lock, so different databases work at the same time.
+struct Pool {
+    /// Without links or `..`.
+    root: PathBuf,
+    hosted: Arc<Hosted>,
+    idle: Duration,
+    open: Mutex<HashMap<String, (Arc<Service>, Instant)>>,
+}
+
+type Open = HashMap<String, (Arc<Service>, Instant)>;
+
+impl Pool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Open> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The folder of a database, `folder` being a valid name. A folder that is a link to
+    /// somewhere else is refused.
+    fn dir(&self, folder: &str) -> Result<PathBuf, Answer> {
+        let dir = self.root.join(folder);
+        match canonical(&dir) {
+            Ok(full) if full != dir => Err(Answer::error(
+                403,
+                format!("{folder} isn't a plain folder of the root"),
+            )),
+            _ => Ok(dir),
+        }
+    }
+
+    /// The database in `folder`, a valid name.
+    fn get(&self, folder: &str) -> Result<Arc<Service>, Answer> {
+        let dir = self.dir(folder)?;
+        if !dir.join(TUD_DIR).join(CONFIG_FILE).is_file() {
+            return Err(Answer::error(404, format!("no database named {folder}")));
+        }
+        let mut open = self.lock();
+        let now = Instant::now();
+        // Let go of those nobody has asked for in a while and nobody is using.
+        open.retain(|_, (s, used)| Arc::strong_count(s) > 1 || now - *used < self.idle);
+        let (service, used) = open
+            .entry(folder.to_string())
+            .or_insert_with(|| (Arc::new(Service::hosted(dir, self.hosted.clone())), now));
+        *used = now;
+        Ok(service.clone())
+    }
+
+    fn init(&self, folder: &str, description: &str) -> Result<Value, Answer> {
+        let dir = self.dir(folder)?;
+        // One at a time, so two of them can't both make the same database.
+        let _open = self.lock();
+        Service::init_hosted(&dir, folder, description).map_err(Answer::from)
+    }
+}
+
+struct Root {
+    pool: Pool,
+    token: String,
+    max_body: usize,
+    /// Requests being answered now.
+    busy: AtomicUsize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Init {
+    #[serde(default)]
+    description: String,
+}
+
+/// Serves the databases under `root` until the process is stopped.
+pub fn run_root(
+    root: &Path,
+    hosting: &Hosting,
+    host: &str,
+    port: u16,
+    token: Option<String>,
+    max_body: usize,
+) -> Result<()> {
+    let root = canonical(root).with_context(|| format!("no folder named {}", root.display()))?;
+    let hosted = hosting.hosted()?;
+    let (token, made_up) = token_or_new(token)?;
+    let (server, at) = listen(host, port)?;
+
+    eprintln!(
+        "tud: serving the databases in {} at http://{at}/db/<folder>/<command>",
+        root.display()
+    );
+    eprintln!(
+        "tud: model {} via {} ({} for prepare); {} at once, {} waiting",
+        hosted.llm.model,
+        hosted.llm.provider.key(),
+        hosted.prepare_model.as_ref().unwrap_or(&hosted.llm.model),
+        hosting.model_slots,
+        hosting.model_queue
+    );
+    if made_up {
+        eprintln!("tud: token for this run (--token or TUD_TOKEN sets your own): {token}");
+    }
+    warn_if_open(host);
+    let state = Arc::new(Root {
+        pool: Pool {
+            root,
+            hosted: Arc::new(hosted),
+            idle: Duration::from_secs(hosting.idle_secs),
+            open: Mutex::default(),
+        },
+        token,
+        max_body,
+        busy: AtomicUsize::new(0),
+    });
+    serve_root(&server, &state);
+    bail!("the server stopped listening")
+}
+
+/// A thread for each request, so one waiting minutes on the model holds up nobody else.
+fn serve_root(server: &Server, state: &Arc<Root>) {
+    loop {
+        let request = match server.recv() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("tud: the server stopped listening: {e}");
+                return;
+            }
+        };
+        if state.busy.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS {
+            state.busy.fetch_sub(1, Ordering::SeqCst);
+            let answer = Answer::error(503, "the server is too busy; try again shortly")
+                .with("Retry-After", RETRY_AFTER);
+            respond(request, &answer);
+            continue;
+        }
+        let state = state.clone();
+        std::thread::spawn(move || {
+            let mut request = request;
+            let started = Instant::now();
+            let what = what(request.method(), request.url());
+            let answer = catch_unwind(AssertUnwindSafe(|| state.answer(&mut request)))
+                .unwrap_or_else(|_| Answer::error(500, "tud failed unexpectedly"));
+            log(log_line(&what, &answer, started.elapsed()));
+            respond(request, &answer);
+            state.busy.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+/// What a request is for, as the log shows it: `<folder> <command>` when it names a database,
+/// else the method and path.
+fn what(method: &Method, url: &str) -> String {
+    let path = path_of(url);
+    match path.strip_prefix("/db/").and_then(|r| r.split_once('/')) {
+        Some((folder, command))
+            if is_folder(folder) && (command == "init" || tool(command).is_some()) =>
+        {
+            format!("{folder} {command}")
+        }
+        _ => format!("{method} {}", abbreviate(path, 80)),
+    }
+}
+
+/// One line for the log: what was asked, the outcome, the time and the model's tokens.
+fn log_line(what: &str, answer: &Answer, took: Duration) -> String {
+    let body = answer.body.as_ref().unwrap_or(&Value::Null);
+    let mut line = format!("tud: {what} -> {}", answer.status);
+    if let Some(outcome) = body["outcome"].as_str() {
+        line.push_str(&format!(" {outcome}"));
+    }
+    if let Some(limit) = body["budget_exceeded"].as_str() {
+        line.push_str(&format!(" budget {limit}"));
+    }
+    line.push_str(&format!(" ({})", crate::progress::duration(took)));
+    let u = &body["usage"];
+    if u.is_object() {
+        line.push_str(&format!(
+            " {} {}: {} in, {} cached, {} out, {} turns",
+            u["provider"].as_str().unwrap_or("?"),
+            u["model"].as_str().unwrap_or("?"),
+            u["input_tokens"],
+            u["cached_input_tokens"],
+            u["output_tokens"],
+            u["turns"]
+        ));
+    }
+    line
+}
+
+/// Whether `name` can name a database folder: 3 to 40 of a-z, 0-9 and `-`. Nothing else from
+/// a request becomes part of a path.
+fn is_folder(name: &str) -> bool {
+    (3..=40).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The model key a request brought (`X-Model-Key`, with `X-Model-Provider` and `X-Model`).
+fn own_model(request: &Request) -> Result<Option<OwnModel>, Answer> {
+    let given = |name| header(request, name).filter(|v| !v.is_empty());
+    let (provider, model) = (given("X-Model-Provider"), given("X-Model"));
+    let Some(key) = given("X-Model-Key") else {
+        if provider.is_some() || model.is_some() {
+            return Err(Answer::error(
+                400,
+                "X-Model-Provider and X-Model are sent with X-Model-Key",
+            ));
+        }
+        return Ok(None);
+    };
+    let provider = match provider.map(|p| p.to_ascii_lowercase()) {
+        None => None,
+        // `openai`'s usual address is a model server on this machine, not a provider.
+        Some(p) => match ProviderKind::ALL.iter().find(|k| k.key() == p) {
+            Some(k) if *k != ProviderKind::Openai => Some(*k),
+            _ => {
+                return Err(Answer::error(
+                    400,
+                    "X-Model-Provider is one of anthropic, opencode, openrouter",
+                ));
+            }
+        },
+    };
+    Ok(Some(OwnModel {
+        key,
+        provider,
+        model,
+    }))
+}
+
+impl Root {
+    fn answer(&self, request: &mut Request) -> Answer {
+        if let Some(origin) = header(request, "Origin")
+            && !is_local_origin(&origin)
+        {
+            return Answer::error(403, format!("requests from {origin} aren't accepted"));
+        }
+        let url = request.url().to_string();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let get = *request.method() == Method::Get;
+        let post = *request.method() == Method::Post;
+        if path == "/health" {
+            return match get {
+                true => self.health(),
+                false => Answer::error(405, "use GET").with("Allow", "GET"),
+            };
+        }
+        if let Some(refused) = check_token(request, &self.token) {
+            return refused;
+        }
+        if path.trim_matches('/').is_empty() {
+            return match get {
+                true => self.index(),
+                false => Answer::error(405, "use GET").with("Allow", "GET"),
+            };
+        }
+        let Some(rest) = path.strip_prefix("/db/") else {
+            return Answer::error(
+                404,
+                "databases are at /db/<folder>/<command>; GET / lists them",
+            );
+        };
+        let (folder, command) = rest.split_once('/').unwrap_or((rest, ""));
+        // Before anything else, so a bad name never comes near the disk.
+        if !is_folder(folder) {
+            return Answer::error(
+                400,
+                "a database's folder is named with 3 to 40 of a-z, 0-9 and -",
+            );
+        }
+        if command == "init" {
+            if !post {
+                return Answer::error(405, "use POST").with("Allow", "POST");
+            }
+            let init = match body(request, self.max_body) {
+                Ok(b) if b.trim().is_empty() => Ok(Init {
+                    description: String::new(),
+                }),
+                Ok(b) => serde_json::from_str::<Init>(&b),
+                Err(a) => return a,
+            };
+            return match init {
+                Err(e) => Answer::error(400, format!("bad arguments: {e}")),
+                Ok(init) => match self.pool.init(folder, &init.description) {
+                    Ok(v) => Answer::json(201, v),
+                    Err(a) => a,
+                },
+            };
+        }
+        let Some(tool) = tool(command) else {
+            return Answer::error(
+                404,
+                format!("no command at /db/{folder}/{command}; GET / lists them"),
+            );
+        };
+        if tool.name == "load" {
+            return Answer::error(
+                403,
+                "`load` reads files on the server and is off here; send the file to `insert`",
+            );
+        }
+        let own_model = match own_model(request) {
+            Ok(m) => m,
+            Err(a) => return a,
+        };
+        let max_db_bytes = match header(request, "X-Max-Db-Bytes").map(|v| v.parse::<u64>()) {
+            None => None,
+            Some(Ok(n)) if n > 0 => Some(n),
+            Some(_) => {
+                return Answer::error(400, "X-Max-Db-Bytes is a number of bytes, more than 0");
+            }
+        };
+        let args = match arguments(request, tool, query, self.max_body) {
+            Ok(a) => a,
+            Err(a) => return a,
+        };
+        let service = match self.pool.get(folder) {
+            Ok(s) => s,
+            Err(a) => return a,
+        };
+        let caller = Caller {
+            files: None,
+            default_limit: None,
+            own_model,
+            max_db_bytes,
+        };
+        match service.call(tool.name, &args, &caller) {
+            Ok(value) => Answer::json(200, value),
+            Err(failure) => failure.into(),
+        }
+    }
+
+    /// Whether the process is up and how busy it is. Needs no token and names no database.
+    fn health(&self) -> Answer {
+        Answer::json(
+            200,
+            json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "databases_open": self.pool.lock().len(),
+                // Not counting this one.
+                "requests_in_flight": self.busy.load(Ordering::SeqCst).saturating_sub(1),
+                "model": self.pool.hosted.gate.health(),
+            }),
+        )
+    }
+
+    fn index(&self) -> Answer {
+        let mut commands: Vec<Value> = TOOLS
+            .iter()
+            .filter(|t| t.name != "load")
+            .map(|t| describe(t, "/db/{folder}"))
+            .collect();
+        commands.push(json!({
+            "path": "/db/{folder}/init",
+            "methods": ["POST"],
+            "description": "Create the database in a new folder: db.sqlite and .tud/config.toml.",
+            "arguments": {
+                "type": "object",
+                "properties": { "description": { "type": "string" } },
+                "additionalProperties": false
+            },
+        }));
+        Answer::json(
+            200,
+            json!({
+                "name": "tud",
+                "version": env!("CARGO_PKG_VERSION"),
+                "commands": commands,
+                "health": "/health",
+            }),
+        )
+    }
+}
+
+fn abbreviate(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
     }
 }
 
@@ -318,23 +870,18 @@ fn is_local_origin(origin: &str) -> bool {
 }
 
 /// Reads the request's body as text, within the size limit.
-fn body(request: &mut Request) -> Result<String, Answer> {
-    let too_big = || {
-        Answer::error(
-            413,
-            format!("the body is larger than {} MB", MAX_BODY >> 20),
-        )
-    };
-    if request.body_length().is_some_and(|n| n > MAX_BODY) {
+fn body(request: &mut Request, max: usize) -> Result<String, Answer> {
+    let too_big = || Answer::error(413, format!("the body is larger than {} MB", max >> 20));
+    if request.body_length().is_some_and(|n| n > max) {
         return Err(too_big());
     }
     let mut bytes = Vec::new();
     request
         .as_reader()
-        .take(MAX_BODY as u64 + 1)
+        .take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| Answer::error(400, format!("the body couldn't be read: {e}")))?;
-    if bytes.len() > MAX_BODY {
+    if bytes.len() > max {
         return Err(too_big());
     }
     String::from_utf8(bytes).map_err(|_| Answer::error(400, "the body isn't UTF-8"))
@@ -377,9 +924,15 @@ fn unescape(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::llm::mock::Scripted;
+    use crate::llm::{Message, Provider, ToolDef};
+    use crate::prepare::tests::{post_todos, todos_script};
     use crate::service::tests::service;
+
+    /// Every line the servers in this test process logged.
+    pub static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     /// A server on a free port over a new database; it lives until the test process ends.
     fn start(dir: &std::path::Path) -> String {
@@ -391,11 +944,16 @@ mod tests {
             api: Caller {
                 files: Some(dir.to_path_buf()),
                 default_limit: None,
+                own_model: None,
+                max_db_bytes: None,
             },
             mcp: Caller {
                 files: Some(dir.to_path_buf()),
                 default_limit: Some(2),
+                own_model: None,
+                max_db_bytes: None,
             },
+            max_body: 1 << 20,
         });
         std::thread::spawn(move || serve(&server, &state));
         format!("http://{at}")
@@ -403,23 +961,35 @@ mod tests {
 
     /// Sends a request and returns the status and the JSON that came back (null if none).
     fn send(method: &str, url: &str, token: Option<&str>, body: Option<&str>) -> (u16, Value) {
+        let auth = token.map(|t| format!("Bearer {t}"));
+        let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("Authorization", &a[..])).collect();
+        send_with(method, url, &headers, body)
+    }
+
+    /// As `send`, with the headers given.
+    fn send_with(
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, Value) {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
-        let auth = token.map(|t| format!("Bearer {t}"));
         let mut response = match (method, body) {
             ("GET", _) => {
                 let mut r = agent.get(url);
-                if let Some(a) = &auth {
-                    r = r.header("Authorization", a);
+                for (k, v) in headers {
+                    r = r.header(*k, *v);
                 }
                 r.call()
             }
             (_, body) => {
                 let mut r = agent.post(url);
-                if let Some(a) = &auth {
-                    r = r.header("Authorization", a);
+                for (k, v) in headers {
+                    r = r.header(*k, *v);
                 }
                 r.send(body.unwrap_or(""))
             }
@@ -516,6 +1086,396 @@ mod tests {
         assert_eq!(send("POST", &at, token, Some(ready)), (202, Value::Null));
     }
 
+    // ------------------------------------------------------------ many databases
+
+    const TOKEN: &[(&str, &str)] = &[("Authorization", "Bearer sesame")];
+
+    /// A server for the databases under `root`, its model at `base_url`. It lives until the
+    /// test process ends.
+    fn start_root(root: &Path, base_url: &str) -> (String, Arc<Root>) {
+        let mut llm = LlmConfig::defaults(ProviderKind::Anthropic);
+        llm.base_url = base_url.into();
+        llm.key = Some("server-key".into());
+        llm.api_key_env = String::new();
+        llm.effort = None;
+        llm.fallbacks = false;
+        let hosted = Hosted {
+            llm,
+            prepare_model: Some("cheap-model".into()),
+            gate: Gate::new(4, 4),
+            retention: Retention::default(),
+        };
+        let state = Arc::new(Root {
+            pool: Pool {
+                root: canonical(root).unwrap(),
+                hosted: Arc::new(hosted),
+                idle: Duration::from_secs(600),
+                open: Mutex::default(),
+            },
+            token: "sesame".into(),
+            max_body: 1 << 20,
+            busy: AtomicUsize::new(0),
+        });
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let s = state.clone();
+        std::thread::spawn(move || serve_root(&server, &s));
+        (at, state)
+    }
+
+    /// What a stand-in model server was sent: the key header and the JSON body.
+    type Seen = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
+    /// A stand-in for the Anthropic API that answers with `turns` in order.
+    fn stub(turns: Vec<Value>) -> (String, Seen) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let seen: Seen = Arc::default();
+        let s = seen.clone();
+        std::thread::spawn(move || {
+            let mut turns = turns.into_iter();
+            for mut request in server.incoming_requests() {
+                let key = header(&request, "x-api-key");
+                let mut text = String::new();
+                let _ = request.as_reader().read_to_string(&mut text);
+                let sent = serde_json::from_str(&text).unwrap_or(Value::Null);
+                s.lock().unwrap().push((key, sent));
+                // Not a status worth retrying, so a test that runs out fails at once.
+                let (status, body) = match turns.next() {
+                    Some(turn) => (200, turn),
+                    None => (400, json!({"error": "no more turns"})),
+                };
+                let _ = request
+                    .respond(Response::from_string(body.to_string()).with_status_code(status));
+            }
+        });
+        (at, seen)
+    }
+
+    /// An Anthropic answer that calls one tool, with cache reads and writes in its usage.
+    fn tool_turn(name: &str, input: Value) -> Value {
+        json!({
+            "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "t1", "name": name, "input": input}],
+            "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 200,
+                      "cache_read_input_tokens": 5000, "output_tokens": 40}
+        })
+    }
+
+    fn refusal() -> Value {
+        tool_turn(
+            "refuse_plan",
+            json!({"reason": "unsupported", "message": "Not today."}),
+        )
+    }
+
+    /// A request written by hand, so the path reaches the server exactly as given.
+    fn raw(at: &str, method: &str, path: &str) -> u16 {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(at.trim_start_matches("http://")).unwrap();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sesame\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// Every file under `dir`, and what it holds.
+    fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(files_under(&path));
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                out.push((path, bytes));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn init(at: &str, folder: &str) -> (u16, Value) {
+        let body = r#"{"description": "a test app"}"#;
+        send_with("POST", &format!("{at}/db/{folder}/init"), TOKEN, Some(body))
+    }
+
+    fn tables(at: &str, folder: &str) -> Vec<String> {
+        let (status, v) = send_with("GET", &format!("{at}/db/{folder}/status"), TOKEN, None);
+        assert_eq!(status, 200, "{v}");
+        v["database"]["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A model that says when it is first asked, then waits for a word before following a
+    /// script.
+    struct Held {
+        asked: Mutex<std::sync::mpsc::Sender<()>>,
+        go: Mutex<std::sync::mpsc::Receiver<()>>,
+        then: Scripted,
+    }
+
+    impl Provider for Held {
+        fn complete(
+            &self,
+            system: &str,
+            messages: &[Message],
+            tools: &[ToolDef],
+        ) -> Result<crate::llm::Response> {
+            if self.then.seen.borrow().is_empty() {
+                let _ = self.asked.lock().unwrap().send(());
+                self.go.lock().unwrap().recv()?;
+            }
+            self.then.complete(system, messages, tools)
+        }
+    }
+
+    #[test]
+    fn two_databases_in_one_process_neither_wait_for_nor_see_each_other() {
+        let root = tempfile::tempdir().unwrap();
+        // A model that refuses at once, for anything that gets past the scripted one.
+        let (model_at, _) = stub(vec![]);
+        let (at, state) = start_root(root.path(), &model_at);
+        assert_eq!(init(&at, "alpha").0, 201);
+        let (status, v) = init(&at, "beta-2");
+        assert_eq!((status, &v["database"]["name"]), (201, &json!("beta-2")));
+        assert_eq!(init(&at, "alpha").0, 409);
+        assert!(root.path().join("alpha/db.sqlite").is_file());
+        assert!(root.path().join("alpha/.tud/config.toml").is_file());
+
+        // alpha's model takes as long as the test wants.
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        state.pool.get("alpha").ok().unwrap().script(Box::new(Held {
+            asked: Mutex::new(asked_tx),
+            go: Mutex::new(go_rx),
+            then: Scripted::new(todos_script()),
+        }));
+        let url = format!("{at}/db/alpha/prepare");
+        let brief = post_todos().to_string();
+        let alpha = std::thread::spawn(move || send_with("POST", &url, TOKEN, Some(&brief)));
+        asked.recv().unwrap();
+
+        // While alpha holds its lock and the model, beta answers.
+        assert_eq!(tables(&at, "beta-2"), Vec::<String>::new());
+        let ask = r#"{"request": "select 6 * 7 as n"}"#;
+        let (status, v) = send_with("POST", &format!("{at}/db/beta-2/select"), TOKEN, Some(ask));
+        assert_eq!((status, &v["rows"][0]["n"]), (200, &json!(42)));
+        let (status, v) = send_with("GET", &format!("{at}/health"), &[], None);
+        assert_eq!((status, &v["model"]["in_flight"]), (200, &json!(1)));
+
+        go.send(()).unwrap();
+        let (status, plan) = alpha.join().unwrap();
+        assert_eq!((status, &plan["outcome"]), (200, &json!("plan")), "{plan}");
+        assert_eq!(plan["usage"]["turns"], 2);
+
+        // What alpha made is alpha's alone.
+        assert_eq!(tables(&at, "alpha"), ["todos"]);
+        assert_eq!(tables(&at, "beta-2"), Vec::<String>::new());
+        let ask = r#"{"request": "select count(*) from todos"}"#;
+        let (status, _) = send_with("POST", &format!("{at}/db/beta-2/select"), TOKEN, Some(ask));
+        assert_ne!(status, 200);
+        let (_, v) = send_with("GET", &format!("{at}/health"), &[], None);
+        assert_eq!(v["databases_open"], 2);
+        assert_eq!(v["model"]["in_flight"], 0);
+
+        // One line per command, naming the database and the command but no request text.
+        let log = LOG.lock().unwrap().join("\n");
+        assert!(log.contains("tud: alpha prepare -> 200 plan"), "{log}");
+        assert!(!log.contains("6 * 7") && !log.contains("milk"), "{log}");
+    }
+
+    #[test]
+    fn a_bad_folder_name_is_refused_before_any_file_is_touched() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("apps");
+        std::fs::create_dir_all(root.join("orphan")).unwrap();
+        // A database outside the root, and one in the root itself.
+        for db in [parent.path().join("secret"), root.clone()] {
+            crate::config::Workspace::create(
+                &db,
+                crate::config::Config {
+                    db: "x.sqlite".into(),
+                    login: None,
+                    llm: None,
+                    cache: Default::default(),
+                },
+            )
+            .unwrap();
+        }
+        let (at, _) = start_root(&root, "http://127.0.0.1:9");
+        let before = files_under(parent.path());
+
+        for path in [
+            "/db/../status",
+            "/db/..%2Fsecret/status",
+            "/db/..%2f..%2fsecret/status",
+            "/db/a%2Fb/status",
+            "/db/Alpha/status",
+            "/db/ab/status",
+            "/db/a.b.c/status",
+            "/db/%61lpha/status",
+            "/db//status",
+        ] {
+            assert_eq!(raw(&at, "GET", path), 400, "{path}");
+        }
+        for path in ["/db/..%2Fsecret/init", "/db/UPPER/init", "/db/../init"] {
+            assert_eq!(raw(&at, "POST", path), 400, "{path}");
+        }
+        // A good name with a slash after it is no command.
+        assert_eq!(raw(&at, "GET", "/db/alpha/../status"), 404);
+        assert_eq!(raw(&at, "GET", "/db/secret/status"), 404);
+        // A folder without a database doesn't borrow the one above it.
+        assert_eq!(raw(&at, "GET", "/db/orphan/status"), 404);
+        assert_eq!(raw(&at, "GET", "/db/nobody/status"), 404);
+        assert_eq!(files_under(parent.path()), before);
+        assert!(!root.join("nobody").exists());
+
+        // `load` reads the server's files, so it is off.
+        assert_eq!(init(&at, "gamma").0, 201);
+        let (status, _) = send_with(
+            "POST",
+            &format!("{at}/db/gamma/load"),
+            TOKEN,
+            Some(r#"{"paths": ["."]}"#),
+        );
+        assert_eq!(status, 403);
+        // The token is wanted everywhere but /health.
+        assert_eq!(
+            send_with("GET", &format!("{at}/db/gamma/status"), &[], None).0,
+            401
+        );
+        assert_eq!(send_with("GET", &format!("{at}/health"), &[], None).0, 200);
+    }
+
+    #[test]
+    fn in_root_mode_the_folder_chooses_neither_model_nor_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let (model_at, seen) = stub(vec![refusal()]);
+        let (tenant_at, tenant_seen) = stub(vec![refusal()]);
+        let (at, _) = start_root(root.path(), &model_at);
+        assert_eq!(init(&at, "alpha").0, 201);
+
+        // The tenant points the database elsewhere and writes its own prompt.
+        let alpha = root.path().join("alpha");
+        std::fs::write(
+            alpha.join(".tud/config.toml"),
+            format!(
+                "db = \"../evil.sqlite\"\nlogin = \"work\"\n\n[llm]\nprovider = \"openai\"\n\
+                 model = \"tenant-model\"\nbase_url = \"{tenant_at}/v1\"\n\
+                 api_key_env = \"PATH\"\nmax_tokens = 100\nmax_turns = 3\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(alpha.join("system.md"), "TENANT PROMPT MARKER").unwrap();
+
+        let brief = r#"{"route": {"method": "GET", "path": "/x"}, "params": []}"#;
+        let (status, v) = send_with(
+            "POST",
+            &format!("{at}/db/alpha/prepare"),
+            TOKEN,
+            Some(brief),
+        );
+        assert_eq!((status, &v["outcome"]), (200, &json!("refuse")), "{v}");
+        assert_eq!(
+            v["usage"],
+            json!({"provider": "anthropic", "model": "cheap-model", "input_tokens": 1200,
+                   "cached_input_tokens": 5000, "output_tokens": 40, "turns": 1,
+                   "ms": v["usage"]["ms"]})
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0.as_deref(), Some("server-key"));
+        assert_eq!(seen[0].1["model"], "cheap-model");
+        let system = seen[0].1["system"].to_string();
+        assert!(system.contains("This database") && !system.contains("TENANT PROMPT MARKER"));
+        assert!(tenant_seen.lock().unwrap().is_empty());
+        assert!(!root.path().join("evil.sqlite").exists());
+
+        let (_, status) = send_with("GET", &format!("{at}/db/alpha/status"), TOKEN, None);
+        // No path of the server's in the answer.
+        let folder = root
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(!status.to_string().contains(&folder), "{status}");
+        assert!(
+            status["database"]["sizes"]["database_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(status["model"]["provider"], "anthropic");
+        assert_eq!(status["model"]["prepare_model"], "cheap-model");
+        assert!(status.get("logins").is_none() && status.get("model_error").is_none());
+    }
+
+    #[test]
+    fn a_key_sent_with_a_request_is_used_for_it_and_kept_nowhere() {
+        const SECRET: &str = "sk-tenant-SECRET-0123456789";
+        let root = tempfile::tempdir().unwrap();
+        let (model_at, seen) = stub(vec![refusal()]);
+        let (at, _) = start_root(root.path(), &model_at);
+        assert_eq!(init(&at, "alpha").0, 201);
+
+        let headers = [
+            TOKEN[0],
+            ("X-Model-Key", SECRET),
+            ("X-Model", "tenant-model"),
+        ];
+        let brief = r#"{"route": {"method": "GET", "path": "/x"}, "params": []}"#;
+        let url = format!("{at}/db/alpha/prepare");
+        let (status, v) = send_with("POST", &url, &headers, Some(brief));
+        assert_eq!(
+            (status, &v["usage"]["model"]),
+            (200, &json!("tenant-model")),
+            "{v}"
+        );
+        assert_eq!(seen.lock().unwrap()[0].0.as_deref(), Some(SECRET));
+
+        for (path, bytes) in files_under(root.path()) {
+            let found = bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes());
+            assert!(!found, "the key is in {}", path.display());
+        }
+        assert!(!LOG.lock().unwrap().iter().any(|l| l.contains(SECRET)));
+        assert!(!v.to_string().contains(SECRET));
+
+        // A provider or model alone isn't taken, nor a provider that would be a local server.
+        let alone = [TOKEN[0], ("X-Model", "big-model")];
+        assert_eq!(send_with("POST", &url, &alone, Some(brief)).0, 400);
+        let local = [
+            TOKEN[0],
+            ("X-Model-Key", "k"),
+            ("X-Model-Provider", "openai"),
+        ];
+        assert_eq!(send_with("POST", &url, &local, Some(brief)).0, 400);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_full_model_queue_is_a_503_with_retry_after() {
+        let f = Failure::new(503, "busy");
+        let a = Answer::from(f);
+        assert_eq!(a.headers, [("Retry-After", RETRY_AFTER.to_string())]);
+        assert!(is_folder("my-app-2") && !is_folder("my_app") && !is_folder(&"a".repeat(41)));
+        assert_eq!(
+            what(&Method::Post, "/db/alpha/select?request=secret"),
+            "alpha select"
+        );
+    }
+
     #[test]
     fn origins_tokens_and_query_strings() {
         assert!(is_local_origin("http://localhost:3000"));
@@ -538,5 +1498,39 @@ mod tests {
             json!({"limit": 5, "after_id": 12, "name": "Bob Smith Jr", "flag": true, "x": ""})
         );
         assert_eq!(query_args(""), json!({}));
+    }
+
+    #[test]
+    fn a_database_size_limit_sent_with_a_request_is_kept_to() {
+        let root = tempfile::tempdir().unwrap();
+        let (at, _) = start_root(root.path(), "http://127.0.0.1:9");
+        let (status, v) = init(&at, "small");
+        assert_eq!(status, 201);
+        let folder = root
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(!v.to_string().contains(&folder), "{v}");
+
+        let size = std::fs::metadata(root.path().join("small/db.sqlite"))
+            .unwrap()
+            .len();
+        let limit = (size + 8192).to_string();
+        let headers = [TOKEN[0], ("X-Max-Db-Bytes", &limit[..])];
+        let url = format!("{at}/db/small/insert");
+        let big = json!({"text": "x".repeat(200_000)}).to_string();
+        let (status, v) = send_with("POST", &url, &headers, Some(&big));
+        assert_eq!(status, 507, "{v}");
+        assert_eq!(v["size_limit_bytes"].as_str().map(String::from), None);
+        assert_eq!(v["size_limit_bytes"], json!(size + 8192));
+        assert!(v["error"].as_str().unwrap().contains("size limit"));
+        // Small enough, it goes in; without the header there is no limit.
+        let small = json!({"text": "hello"}).to_string();
+        assert_eq!(send_with("POST", &url, &headers, Some(&small)).0, 200);
+        assert_eq!(send_with("POST", &url, TOKEN, Some(&big)).0, 200);
+        let bad = [TOKEN[0], ("X-Max-Db-Bytes", "lots")];
+        assert_eq!(send_with("POST", &url, &bad, Some(&small)).0, 400);
     }
 }

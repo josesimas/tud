@@ -165,8 +165,16 @@ fn parse_response(v: &Value) -> Result<Response> {
         Some("stop") => StopReason::EndTurn,
         _ => StopReason::Other,
     };
+    // `prompt_tokens` includes what came from the cache.
+    let cached = v["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
     let usage = Usage {
-        input_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        input_tokens: v["usage"]["prompt_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_sub(cached),
+        cached_input_tokens: cached,
         output_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
     };
     Ok(Response {

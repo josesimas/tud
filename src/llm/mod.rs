@@ -66,15 +66,19 @@ pub enum StopReason {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// Input read at the full price (with Anthropic, also what was written to the cache).
     pub input_tokens: u64,
+    /// Input read from the provider's prompt cache, priced lower; not part of `input_tokens`.
+    pub cached_input_tokens: u64,
     pub output_tokens: u64,
 }
 
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, o: Usage) {
         self.input_tokens += o.input_tokens;
+        self.cached_input_tokens += o.cached_input_tokens;
         self.output_tokens += o.output_tokens;
     }
 }
@@ -200,7 +204,13 @@ fn post_json(
         }
         let retryable = status == 408 || status == 429 || status >= 500;
         if retryable && attempt < 3 {
-            std::thread::sleep(retry_after.unwrap_or(delay));
+            let wait = retry_after.unwrap_or(delay);
+            // Every database a server holds shares the provider's limits; say when they bite.
+            eprintln!(
+                "tud: the model provider answered HTTP {status}; waiting {}s",
+                wait.as_secs()
+            );
+            std::thread::sleep(wait);
             delay *= 2;
             continue;
         }
