@@ -212,7 +212,12 @@ impl Brief {
     pub fn rules(&self) -> agent::PlanRules {
         let mut samples = Vec::new();
         if let Some(sample) = &self.sample {
-            for part in [&sample.query, &sample.body].into_iter().flatten() {
+            // A list's `sort` names a column, which the plan writes in `CASE :sort WHEN ...`.
+            let mut query = sample.query.clone();
+            if let Some(q) = query.as_mut().and_then(Value::as_object_mut) {
+                q.remove("sort");
+            }
+            for part in [&query, &sample.body].into_iter().flatten() {
                 strings(part, &mut samples);
             }
         }
@@ -232,6 +237,11 @@ impl Brief {
             .join(" ")
             .to_lowercase(),
             nudged: Default::default(),
+            sample: self.sample.as_ref().map(|s| agent::Sample {
+                path: s.path.clone(),
+                query: s.query.clone(),
+                body: s.body.clone(),
+            }),
         }
     }
 
@@ -517,6 +527,7 @@ pub mod tests {
             first.contains("POST /habits/{id}/reset") && first.contains("marks the appointment")
         );
         assert!(first.contains("(:since IS NULL OR starts_at >= :since)"));
+        assert!(first.contains("CASE :sort WHEN 'spent_on' THEN spent_on END"));
         assert!(
             first.contains("`GET /availability` or `GET /insights` with none of those is refused")
         );
@@ -1027,6 +1038,7 @@ pub mod tests {
                 json!({
                     "steps": [{ "name": "order", "expect": "one",
                                 "sql": "INSERT INTO orders (owner_id) VALUES (:auth_user) RETURNING id" }],
+                    "input": { "body": { "type": "object", "properties": { "product": { "type": "string" } } } },
                     "output": { "status": 201, "body": "$order" }
                 }),
             )],
@@ -1409,5 +1421,119 @@ pub mod tests {
             "policy": { "entity": "appointments", "owner_column": "owner_id" }
         }));
         assert_eq!(prepare(&s, &p, &b).unwrap()["outcome"], "plan");
+    }
+
+    #[test]
+    fn the_request_the_route_was_made_for_must_pass_the_plans_input() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(
+            "CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT,
+                                    spent_on TEXT, amount REAL, owner_id INTEGER NOT NULL)",
+        )
+        .unwrap();
+        op.commit("set up").unwrap();
+        // A list in the shape of the backend's conventions: limit, cursor and sort, bound and
+        // declared, sort as an enum ordered with CASE.
+        let list = "SELECT id, category, spent_on, amount FROM expenses
+                    WHERE owner_id = :auth_user AND (:category IS NULL OR category = :category)
+                      AND (:cursor IS NULL OR id < :cursor)
+                    ORDER BY CASE :sort WHEN 'spent_on' THEN spent_on WHEN 'amount' THEN amount END,
+                             CASE :sort WHEN '-spent_on' THEN spent_on WHEN '-amount' THEN amount END DESC,
+                             id DESC
+                    LIMIT coalesce(:limit, 50)";
+        let query = |sort: Value| {
+            json!({ "type": "object", "additionalProperties": false, "properties": {
+                "category": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "cursor": { "type": "integer" },
+                "sort": sort
+            } })
+        };
+        let plan = |input: Value| {
+            (
+                "return_plan",
+                json!({ "steps": [{ "name": "rows", "expect": "many", "sql": list }],
+                        "input": input, "output": { "status": 200, "body": "$rows" } }),
+            )
+        };
+        let p = Scripted::new(vec![
+            // As the measured model answered: an enum without the value the sample sends.
+            vec![plan(
+                json!({ "query": query(json!({ "type": "string", "enum": ["date", "amount"] })) }),
+            )],
+            // A schema the backend's validator can't compile.
+            vec![plan(
+                json!({ "query": query(json!({ "type": "string", "minLength": "three" })) }),
+            )],
+            vec![plan(json!({ "query": query(json!({ "type": "string",
+                "enum": ["spent_on", "-spent_on", "amount", "-amount"] })) }))],
+        ]);
+        let b = brief(json!({
+            "route": { "method": "GET", "path": "/expenses" },
+            "sample": { "query": { "category": "food", "sort": "spent_on" } },
+            "params": ["category", "sort", "limit", "cursor", "auth_user", "auth_role"],
+            "policy": { "entity": "expenses", "owner_column": "owner_id" }
+        }));
+        let out = prepare(&s, &p, &b).unwrap();
+        assert_eq!(out["outcome"], "plan");
+        let e = error_after(&p, 0);
+        assert!(
+            e.contains(r#"its value "spent_on" at query/sort fails `enum`"#),
+            "{e}"
+        );
+        assert!(
+            e.contains("Make `input.query` accept the request this route was made for"),
+            "{e}"
+        );
+        assert!(error_after(&p, 1).contains("`input.query` isn't a valid JSON Schema"));
+
+        // Values are read as the backend reads them: text that parses as the declared type.
+        let ok = |input: Value, sample: Value| {
+            let p = Scripted::new(vec![vec![plan(input)]]);
+            let mut v = json!({
+                "route": { "method": "GET", "path": "/expenses" },
+                "params": ["category", "sort", "limit", "cursor", "auth_user"],
+                "policy": { "entity": "expenses", "owner_column": "owner_id" }
+            });
+            v["sample"] = sample;
+            prepare(&s, &p, &brief(v)).map(|v| v["outcome"].clone())
+        };
+        let full = json!({ "query": query(json!({ "type": "string", "enum": ["amount"] })) });
+        assert_eq!(
+            ok(
+                full.clone(),
+                json!({ "query": { "limit": "20", "cursor": "7" } })
+            )
+            .unwrap(),
+            "plan"
+        );
+        let e = ok(full.clone(), json!({ "query": { "limit": "lots" } })).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("script exhausted"),
+            "sent back: {e:#}"
+        );
+        let e = ok(full, json!({ "query": { "limit": "500" } })).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("script exhausted"),
+            "sent back: {e:#}"
+        );
+        // A query sent to a plan that declares none is refused, as the backend refuses it.
+        let p = Scripted::new(vec![vec![(
+            "return_plan",
+            json!({ "steps": [{ "name": "rows", "expect": "many",
+                "sql": "SELECT id FROM expenses WHERE owner_id = :auth_user" }],
+                "output": { "status": 200, "body": "$rows" } }),
+        )]]);
+        let b = brief(json!({
+            "route": { "method": "GET", "path": "/expenses" },
+            "sample": { "query": { "category": "food" } },
+            "params": ["category", "auth_user"],
+            "policy": { "entity": "expenses", "owner_column": "owner_id" }
+        }));
+        assert!(prepare(&s, &p, &b).is_err());
+        assert!(error_after(&p, 0).contains(
+            "sends a query ({\"category\":\"food\"}), and the plan declares no `input.query`"
+        ));
     }
 }

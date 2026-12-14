@@ -16,7 +16,7 @@ use crate::llm::{Block, Message, Provider, Role, StopReason, Usage};
 use crate::store::{Op, Store};
 use crate::usage::Meter;
 
-pub use plan::{PlanRules, check_plan, is_name};
+pub use plan::{PlanRules, Sample, check_plan, is_name};
 
 /// Loads a structured blob into a table, as the `bulk_load` tool does.
 pub fn bulk_load(op: &Op, input: &serde_json::Value) -> Result<String> {

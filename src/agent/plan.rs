@@ -2,7 +2,7 @@
 //! by someone else) or a refusal. Nothing here runs a step.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value as Json, json};
@@ -39,6 +39,17 @@ pub struct PlanRules {
     pub said: String,
     /// The required query parameters a GET plan was already sent back for.
     pub nudged: RefCell<BTreeSet<String>>,
+    /// The request the route was made for, which the plan's `input` must take as the backend
+    /// will check it. None: the brief came without one.
+    pub sample: Option<Sample>,
+}
+
+/// The parts of the request a route was made for, as the brief gives them.
+#[derive(Debug, Clone, Default)]
+pub struct Sample {
+    pub path: Option<Json>,
+    pub query: Option<Json>,
+    pub body: Option<Json>,
 }
 
 impl PlanRules {
@@ -314,6 +325,10 @@ pub fn check_plan(
         );
     }
 
+    if let Some(sample) = &rules.sample {
+        takes_the_sample(sample, &input)?;
+    }
+
     if let Some(owner) = &rules.owner_column {
         for table in created {
             if !store.has_column(table, owner)? {
@@ -358,6 +373,103 @@ fn names_or_none<'a>(names: impl Iterator<Item = &'a str>) -> String {
         true => "none".into(),
         false => names.join(", "),
     }
+}
+
+/// The plan's `input` takes the request the route was made for, checked as the backend checks
+/// every request (TLB's `executor::inputs`): path and query values are text, read as the type
+/// their property declares when they parse as it; a missing body is `{}`; each part is then
+/// validated against its schema. A query or body sent to a plan that declares no schema for it
+/// fails; the path, being the route itself, doesn't.
+fn takes_the_sample(sample: &Sample, input: &Map<String, Json>) -> Result<()> {
+    let texts = |part: &Option<Json>| -> BTreeMap<String, String> {
+        part.as_ref()
+            .and_then(Json::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| {
+                let text = match value {
+                    Json::String(s) => s.clone(),
+                    Json::Null => String::new(),
+                    other => other.to_string(),
+                };
+                (name.clone(), text)
+            })
+            .collect()
+    };
+    let path = coerce(texts(&sample.path), input.get("path"));
+    let query = coerce(texts(&sample.query), input.get("query"));
+    let body = match &sample.body {
+        None | Some(Json::Null) => json!({}),
+        Some(body) => body.clone(),
+    };
+    for (part, sent) in [("path", &path), ("query", &query), ("body", &body)] {
+        let Some(schema) = input.get(part) else {
+            if part != "path" && sent.as_object().is_none_or(|o| !o.is_empty()) {
+                bail!(
+                    "the request this route was made for sends a {part} ({sent}), and the plan \
+                     declares no `input.{part}`: declare what it takes there, so that request is \
+                     accepted"
+                );
+            }
+            continue;
+        };
+        let validator = jsonschema::validator_for(schema)
+            .map_err(|e| anyhow!("`input.{part}` isn't a valid JSON Schema: {e}"))?;
+        if let Some(e) = validator.iter_errors(sent).next() {
+            let at = e.instance_path().to_string();
+            let schema_path = e.schema_path().to_string();
+            let keyword = schema_path.rsplit('/').next().unwrap_or_default();
+            bail!(
+                "the request this route was made for doesn't fit `input.{part}`: its value {} \
+                 at {} fails `{keyword}` ({e}). Make `input.{part}` accept the request this \
+                 route was made for (the backend checks every call against it, this one first): \
+                 add the value to the enum, widen the type, or leave the parameter out of \
+                 `required`",
+                e.instance(),
+                if at.is_empty() {
+                    format!("`input.{part}`")
+                } else {
+                    format!("{part}{at}")
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Text from the path or the query, read as the type its property declares when it parses as
+/// one (`true` and `1` are true), as the backend reads it; otherwise left as text.
+fn coerce(values: BTreeMap<String, String>, schema: Option<&Json>) -> Json {
+    let properties = schema.and_then(|s| s["properties"].as_object());
+    let map: Map<String, Json> = values
+        .into_iter()
+        .map(|(name, text)| {
+            let types: Vec<&str> = match properties.and_then(|p| p.get(&name)).map(|p| &p["type"]) {
+                Some(Json::String(t)) => vec![t.as_str()],
+                Some(Json::Array(ts)) => ts.iter().filter_map(Json::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let value = types
+                .iter()
+                .find_map(|t| match *t {
+                    "integer" => text.parse::<i64>().ok().map(Json::from),
+                    "number" => text
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(|f| serde_json::Number::from_f64(f).map(Json::Number)),
+                    "boolean" => match text.as_str() {
+                        "true" | "1" => Some(Json::Bool(true)),
+                        "false" | "0" => Some(Json::Bool(false)),
+                        _ => None,
+                    },
+                    "null" if text.is_empty() => Some(Json::Null),
+                    _ => None,
+                })
+                .unwrap_or(Json::String(text));
+            (name, value)
+        })
+        .collect();
+    Json::Object(map)
 }
 
 /// A part of `input` is a JSON Schema of an object: `type: object`, its parameters under
@@ -416,6 +528,9 @@ fn check_schema(part: &str, schema: &Json) -> Result<()> {
     ) {
         bail!("`input.{part}.additionalProperties` must be true, false or a schema");
     }
+    // What the backend makes of it, with the same crate and draft.
+    jsonschema::validator_for(schema)
+        .map_err(|e| anyhow!("`input.{part}` isn't a valid JSON Schema: {e}"))?;
     Ok(())
 }
 
