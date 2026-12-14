@@ -1198,7 +1198,8 @@ pub mod tests {
         assert_eq!(
             v["usage"],
             json!({"provider": "mock", "model": "scripted", "input_tokens": 200,
-                   "cached_input_tokens": 100, "output_tokens": 20, "turns": 2,
+                   "cached_input_tokens": 100, "cache_write_input_tokens": 0,
+                   "output_tokens": 20, "turns": 2,
                    "ms": v["usage"]["ms"]})
         );
         assert_eq!(v["tables"], json!({"reads": [], "writes": ["todos"]}));
@@ -1488,6 +1489,7 @@ pub mod tests {
         assert_eq!(op["usage"]["turns"], 2);
         assert_eq!(op["usage"]["output_tokens"], 20);
         assert_eq!(op["usage"]["provider"], "mock");
+        assert_eq!(op["usage"]["cache_write_input_tokens"], 0);
         assert_eq!(op["undoable"], true);
         // The set-up operation asked no model.
         assert!(history["operations"][1]["usage"].is_null());

@@ -102,6 +102,17 @@ pub struct Hosting {
     /// With --root: the provider's address (default: its usual one).
     #[arg(long)]
     base_url: Option<String>,
+    /// With --root: how hard the model thinks (Anthropic's effort), or `none` to send no
+    /// effort at all (default: the provider's usual, medium for Anthropic).
+    #[arg(long, value_parser = ["low", "medium", "high", "xhigh", "max", "none"])]
+    effort: Option<String>,
+    /// With --root: don't ask for Anthropic's server-side refusal fallbacks.
+    #[arg(long)]
+    no_fallbacks: bool,
+    /// With --root: the most tokens one answer of the model may have (default: the
+    /// provider's usual).
+    #[arg(long)]
+    max_tokens: Option<u32>,
     /// With --root: the environment variable holding the model key (default: the provider's
     /// usual one, such as ANTHROPIC_API_KEY).
     #[arg(long)]
@@ -148,6 +159,17 @@ impl Hosting {
         }
         if let Some(url) = &self.base_url {
             llm.base_url = url.clone();
+        }
+        match self.effort.as_deref() {
+            None => {}
+            Some("none") => llm.effort = None,
+            Some(effort) => llm.effort = Some(effort.to_string()),
+        }
+        if self.no_fallbacks {
+            llm.fallbacks = false;
+        }
+        if let Some(n) = self.max_tokens {
+            llm.max_tokens = n;
         }
         let env = self.api_key_env.clone().unwrap_or(llm.api_key_env.clone());
         let key = match &self.api_key_file {
@@ -1155,6 +1177,11 @@ pub mod tests {
             gate: Gate::new(4, 4),
             retention: Retention::default(),
         };
+        start_hosted(root, hosted)
+    }
+
+    /// A server for the databases under `root` with the server settings given.
+    fn start_hosted(root: &Path, hosted: Hosted) -> (String, Arc<Root>) {
         let state = Arc::new(Root {
             pool: Pool {
                 root: canonical(root).unwrap(),
@@ -1440,7 +1467,8 @@ pub mod tests {
         assert_eq!(
             v["usage"],
             json!({"provider": "anthropic", "model": "cheap-model", "input_tokens": 1200,
-                   "cached_input_tokens": 5000, "output_tokens": 40, "turns": 1,
+                   "cached_input_tokens": 5000, "cache_write_input_tokens": 200,
+                   "output_tokens": 40, "turns": 1,
                    "ms": v["usage"]["ms"]})
         );
 
@@ -1671,5 +1699,78 @@ pub mod tests {
         .unwrap();
         let (status, v) = send_with("GET", &url("status"), TOKEN, None);
         assert_eq!((status, &v["database"]["pending"]), (200, &json!(1)));
+    }
+
+    #[test]
+    fn the_hosting_flags_reach_the_model_request() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            hosting: Hosting,
+        }
+        use clap::Parser;
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("key.txt");
+        std::fs::write(&key, "file-key\n").unwrap();
+        let (model_at, seen) = stub(vec![refusal(), refusal()]);
+        let args = Args::try_parse_from([
+            "tud",
+            "--base-url",
+            &model_at,
+            "--api-key-file",
+            key.to_str().unwrap(),
+            "--effort",
+            "low",
+            "--no-fallbacks",
+            "--max-tokens",
+            "999",
+        ])
+        .unwrap();
+        let (at, _) = start_hosted(root.path(), args.hosting.hosted().unwrap());
+        assert_eq!(init(&at, "app-one").0, 201);
+        let brief = r#"{"route": {"method": "GET", "path": "/x"}, "params": []}"#;
+        assert_eq!(
+            send_with(
+                "POST",
+                &format!("{at}/db/app-one/prepare"),
+                TOKEN,
+                Some(brief)
+            )
+            .0,
+            200
+        );
+        {
+            let seen = seen.lock().unwrap();
+            let (key, body) = &seen[0];
+            assert_eq!(key.as_deref(), Some("file-key"));
+            assert_eq!(body["output_config"]["effort"], "low");
+            assert!(body.get("fallbacks").is_none(), "{body}");
+            assert_eq!(body["max_tokens"], 999);
+        }
+
+        // `none` sends no effort; without the flags the provider's usual settings go.
+        let args = Args::try_parse_from([
+            "tud",
+            "--base-url",
+            &model_at,
+            "--api-key-file",
+            key.to_str().unwrap(),
+            "--effort",
+            "none",
+        ])
+        .unwrap();
+        let hosted = args.hosting.hosted().unwrap();
+        assert_eq!(hosted.llm.effort, None);
+        assert!(hosted.llm.fallbacks, "the default is kept");
+        assert_eq!(
+            hosted.llm.max_tokens,
+            LlmConfig::defaults(ProviderKind::Anthropic).max_tokens
+        );
+        let args = Args::try_parse_from(["tud", "--api-key-file", key.to_str().unwrap()]).unwrap();
+        assert_eq!(
+            args.hosting.hosted().unwrap().llm.effort.as_deref(),
+            Some("medium")
+        );
+        assert!(Args::try_parse_from(["tud", "--effort", "extreme"]).is_err());
     }
 }

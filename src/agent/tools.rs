@@ -181,7 +181,9 @@ fn all() -> Vec<ToolDef> {
                 "steps": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
                     "name": {"type": "string", "description": "A short word, e.g. row; the output refers to it as $row."},
                     "sql": {"type": "string", "description": "One statement with :named parameters."},
-                    "expect": {"type": "string", "enum": ["one", "optional", "many", "none"]}
+                    "expect": {"type": "string", "enum": ["one", "optional", "many", "none"]},
+                    "columns": {"type": "object", "description": "How to present columns SQLite has no type for, e.g. {\"done\": \"boolean\", \"tags\": \"json\"}.",
+                        "additionalProperties": {"type": "string", "enum": ["boolean", "json"]}}
                 }, "required": ["name", "sql", "expect"]}},
                 "input": {"type": "object", "description": "A JSON Schema for each part of the request that is used.", "properties": {
                     "path": {"type": "object"},
@@ -219,7 +221,7 @@ pub fn call(
     name: &str,
     input: &Json,
     only: Option<&[i64]>,
-    params: &[String],
+    rules: &plan::PlanRules,
 ) -> Result<Step> {
     if !definitions(mode).iter().any(|t| t.name == name) {
         bail!("tool {name} is not available for this command");
@@ -331,7 +333,10 @@ pub fn call(
         }
         "return_plan" => {
             return Ok(Step::Done(Outcome::Plan(plan::check_plan(
-                store, input, params,
+                store,
+                input,
+                rules,
+                &op.created_tables()?,
             )?)));
         }
         "refuse_plan" => {

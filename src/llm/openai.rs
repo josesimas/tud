@@ -175,6 +175,7 @@ fn parse_response(v: &Value) -> Result<Response> {
             .unwrap_or(0)
             .saturating_sub(cached),
         cached_input_tokens: cached,
+        cache_write_input_tokens: 0,
         output_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
     };
     Ok(Response {

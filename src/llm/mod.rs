@@ -72,6 +72,8 @@ pub struct Usage {
     pub input_tokens: u64,
     /// Input read from the provider's prompt cache, priced lower; not part of `input_tokens`.
     pub cached_input_tokens: u64,
+    /// The part of `input_tokens` written to the provider's prompt cache, priced higher.
+    pub cache_write_input_tokens: u64,
     pub output_tokens: u64,
 }
 
@@ -79,6 +81,7 @@ impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, o: Usage) {
         self.input_tokens += o.input_tokens;
         self.cached_input_tokens += o.cached_input_tokens;
+        self.cache_write_input_tokens += o.cache_write_input_tokens;
         self.output_tokens += o.output_tokens;
     }
 }

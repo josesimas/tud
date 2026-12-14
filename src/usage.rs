@@ -176,6 +176,7 @@ impl Meter {
             "model": *self.model.borrow(),
             "input_tokens": u.input_tokens,
             "cached_input_tokens": u.cached_input_tokens,
+            "cache_write_input_tokens": u.cache_write_input_tokens,
             "output_tokens": u.output_tokens,
             "turns": self.turns.get(),
             "ms": self.took.get().as_millis() as u64,
@@ -292,6 +293,7 @@ mod tests {
             Some(Usage {
                 input_tokens: 10,
                 cached_input_tokens: 5,
+                cache_write_input_tokens: 0,
                 output_tokens: output,
             }),
             Duration::from_millis(2),

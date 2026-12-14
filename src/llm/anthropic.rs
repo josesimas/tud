@@ -130,6 +130,9 @@ fn parse_response(v: &Value) -> Result<Response> {
                 .as_u64()
                 .unwrap_or(0),
         cached_input_tokens: v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        cache_write_input_tokens: v["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0),
         output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
     };
     Ok(Response {
@@ -203,6 +206,7 @@ mod tests {
             Usage {
                 input_tokens: 8,
                 cached_input_tokens: 700,
+                cache_write_input_tokens: 5,
                 output_tokens: 4
             }
         );

@@ -1018,7 +1018,7 @@ impl App<'_> {
     /// organizing them is an operation of its own, which undoing this one wouldn't revert. A
     /// plan is never saved in the cache; whoever asked keeps it.
     fn prepare(&self, brief: &prepare::Brief) -> Result<serde_json::Value> {
-        let agent = self.agent()?.params(brief.params().to_vec());
+        let agent = self.agent()?.rules(brief.rules());
         let done = prepare::run(&self.store, &agent, brief)?;
         self.explain(&done.statements, None);
         self.usage(&agent);

@@ -59,6 +59,7 @@ impl Provider for Scripted {
             usage: Usage {
                 input_tokens: 100,
                 cached_input_tokens: 50,
+                cache_write_input_tokens: 0,
                 output_tokens: 10,
             },
         })

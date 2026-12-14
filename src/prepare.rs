@@ -208,8 +208,21 @@ impl Brief {
         Ok(())
     }
 
-    pub fn params(&self) -> &[String] {
-        &self.params
+    /// What a plan for this brief is held to.
+    pub fn rules(&self) -> agent::PlanRules {
+        let mut samples = Vec::new();
+        if let Some(sample) = &self.sample {
+            for part in [&sample.query, &sample.body].into_iter().flatten() {
+                strings(part, &mut samples);
+            }
+        }
+        agent::PlanRules {
+            params: self.params.clone(),
+            method: self.route.method.clone(),
+            path: self.route.path.clone(),
+            owner_column: self.policy.as_ref().and_then(|p| p.owner_column.clone()),
+            samples,
+        }
     }
 
     /// Whether the schema may only grow (`policy.schema = "additive"`).
@@ -287,6 +300,16 @@ impl Brief {
     }
 }
 
+/// Every text value in a JSON value.
+fn strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+        Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+        _ => {}
+    }
+}
+
 /// JSON with its angle brackets written as escapes; still the same JSON.
 fn quoted(json: &str) -> String {
     json.replace('<', "\\u003c").replace('>', "\\u003e")
@@ -313,7 +336,8 @@ pub fn run(store: &Store, agent: &Agent, brief: &Brief) -> Result<Prepared> {
         Outcome::Plan(plan) => {
             // Checked when the model sent it; checked again as the last thing before the
             // commit, against the schema that is about to be kept.
-            let mut body = match agent::check_plan(store, &plan, brief.params()) {
+            let created = op.created_tables()?;
+            let mut body = match agent::check_plan(store, &plan, &brief.rules(), &created) {
                 Ok(p) => p,
                 Err(e) => {
                     let e = e.context("the plan no longer fits the schema it was made with");
@@ -415,7 +439,7 @@ pub mod tests {
     }
 
     fn prepare(s: &Store, p: &Scripted, b: &Brief) -> Result<Value> {
-        let agent = Agent::new(p, "sys".into(), 20, false).params(b.params().to_vec());
+        let agent = Agent::new(p, "sys".into(), 20, false).rules(b.rules());
         run(s, &agent, b).map(|done| done.body)
     }
 
@@ -478,6 +502,14 @@ pub mod tests {
         assert!(first.contains("<params>:title, :done, :auth_user</params>"));
         assert!(first.contains("owner column: owner_id"));
         assert!(first.contains("return_plan") && first.contains("(no tables yet)"));
+        // The rules for action routes and for the caller are in what the model reads.
+        assert!(
+            first.contains("POST /habits/{id}/reset") && first.contains("marks the appointment")
+        );
+        assert!(
+            first.contains("never put them in an expression of their own")
+                || first.contains("Never put them in an expression of their own")
+        );
     }
 
     #[test]
@@ -526,7 +558,7 @@ pub mod tests {
                 "return_plan",
                 json!({
                     "steps": [{ "name": "row", "sql": by_id, "expect": "one" }],
-                    "input": { "query": { "properties": { "auth_user": { "type": "string" } } } },
+                    "input": { "query": { "type": "object", "properties": { "auth_user": { "type": "string" } } } },
                     "output": { "status": 200, "body": "$row" }
                 }),
             )],
@@ -898,5 +930,340 @@ pub mod tests {
             json!({ "route": { "method": "GET", "path": "/x" }, "params": [],
                       "policy": { "schema": "additive" } }),
         );
+    }
+
+    #[test]
+    fn a_foreign_key_to_the_users_view_is_refused_as_it_is_made() {
+        let (_d, s) = store_with_tlb();
+        let p = Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                amount REAL, owner_id INTEGER NOT NULL REFERENCES users(id))" }),
+            )],
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                amount REAL, owner_id INTEGER NOT NULL REFERENCES _tlb_users(id))" }),
+            )],
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                amount REAL, owner_id INTEGER NOT NULL)" }),
+            )],
+            vec![(
+                "return_plan",
+                json!({
+                    "steps": [{ "name": "row", "expect": "one",
+                                "sql": "INSERT INTO expenses (amount, owner_id) VALUES (:amount, :auth_user) RETURNING id, amount" }],
+                    "input": { "body": { "type": "object", "properties": { "amount": { "type": "number" } } } },
+                    "output": { "status": 201, "body": "$row" }
+                }),
+            )],
+        ]);
+        let b = brief(json!({
+            "route": { "method": "POST", "path": "/expenses" },
+            "sample": { "body": { "amount": 12.5 } },
+            "params": ["amount", "auth_user"],
+            "policy": { "entity": "expenses", "owner_column": "owner_id" }
+        }));
+        let plan = prepare(&s, &p, &b).unwrap();
+        assert_eq!(plan["outcome"], "plan");
+        let e = error_after(&p, 0);
+        assert!(
+            e.contains("can't be a foreign key to users") && e.contains("a view"),
+            "{e}"
+        );
+        assert!(
+            e.contains("plain INTEGER") && e.contains("no REFERENCES"),
+            "{e}"
+        );
+        assert!(error_after(&p, 1).contains("one of the backend's own tables"));
+        let keys = s
+            .query(
+                "SELECT count(*) FROM pragma_foreign_key_list('expenses')",
+                None,
+            )
+            .unwrap();
+        assert_eq!(keys.rows[0][0], rusqlite::types::Value::Integer(0));
+    }
+
+    #[test]
+    fn a_new_child_table_without_the_owner_column_is_sent_back() {
+        let (_d, s) = store();
+        let insert = json!({
+            "steps": [
+                { "name": "order", "expect": "one",
+                  "sql": "INSERT INTO orders (owner_id) VALUES (:auth_user) RETURNING id" },
+                { "name": "line", "expect": "none",
+                  "sql": "INSERT INTO order_lines (order_id, product, owner_id) VALUES (last_insert_rowid(), :product, :auth_user)" }
+            ],
+            "input": { "body": { "type": "object", "properties": { "product": { "type": "string" } } } },
+            "output": { "status": 201, "body": "$order" }
+        });
+        let p = Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL);
+                                CREATE TABLE order_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, product TEXT)" }),
+            )],
+            vec![(
+                "return_plan",
+                json!({
+                    "steps": [{ "name": "order", "expect": "one",
+                                "sql": "INSERT INTO orders (owner_id) VALUES (:auth_user) RETURNING id" }],
+                    "output": { "status": 201, "body": "$order" }
+                }),
+            )],
+            vec![(
+                "sql_execute",
+                json!({ "sql": "ALTER TABLE order_lines ADD COLUMN owner_id INTEGER" }),
+            )],
+            vec![("return_plan", insert)],
+        ]);
+        let b = brief(json!({
+            "route": { "method": "POST", "path": "/orders" },
+            "sample": { "body": { "product": "lamp" } },
+            "params": ["product", "auth_user"],
+            "policy": { "entity": "orders", "owner_column": "owner_id" }
+        }));
+        let plan = prepare(&s, &p, &b).unwrap();
+        assert_eq!(plan["outcome"], "plan");
+        let e = error_after(&p, 1);
+        assert!(
+            e.contains("table order_lines") && e.contains("has no owner_id column"),
+            "{e}"
+        );
+        assert!(
+            e.contains("ALTER TABLE order_lines ADD COLUMN owner_id"),
+            "{e}"
+        );
+        assert_eq!(plan["tables"]["writes"], json!(["order_lines", "orders"]));
+
+        // Without an owner column the rows have no owner, and nothing is asked of new tables.
+        let (_d, s) = store();
+        let p = Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)" }),
+            )],
+            vec![(
+                "return_plan",
+                json!({ "steps": [{ "name": "rows", "expect": "many", "sql": "SELECT id, name FROM tags" }],
+                        "output": { "status": 200, "body": "$rows" } }),
+            )],
+        ]);
+        let b = brief(
+            json!({ "route": { "method": "GET", "path": "/tags" }, "params": [],
+                              "policy": { "entity": "tags" } }),
+        );
+        assert_eq!(prepare(&s, &p, &b).unwrap()["outcome"], "plan");
+    }
+
+    #[test]
+    fn the_shape_the_backend_checks_is_checked_in_the_same_compilation() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(TODOS).unwrap();
+        op.commit("set up").unwrap();
+        let path = json!({ "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"] });
+        let body = json!({ "type": "object", "properties": { "title": { "type": "string" } } });
+        let good_sql = "UPDATE todos SET title = :title WHERE id = :id AND owner_id = :auth_user RETURNING id, title";
+        let plan = |sql: &str, expect: &str, input: Value, output: Value, columns: Value| {
+            let mut step = json!({ "name": "row", "sql": sql, "expect": expect });
+            if !columns.is_null() {
+                step["columns"] = columns;
+            }
+            (
+                "return_plan",
+                json!({ "steps": [step], "input": input, "output": output }),
+            )
+        };
+        let ok_input = || json!({ "path": path, "body": body });
+        let ok_output = || json!({ "status": 200, "body": "$row" });
+        let turns: Vec<Vec<(&str, Value)>> = vec![
+            // (a) a part that isn't an object schema, or isn't valid
+            vec![plan(
+                good_sql,
+                "one",
+                json!({ "path": { "id": { "type": "integer" } }, "body": body }),
+                ok_output(),
+                Value::Null,
+            )],
+            vec![plan(
+                good_sql,
+                "one",
+                json!({ "path": path, "body": { "type": "object", "properties": { "title": { "type": "text" } } } }),
+                ok_output(),
+                Value::Null,
+            )],
+            vec![plan(
+                good_sql,
+                "one",
+                json!({ "path": path, "body": { "type": "object", "properties": { "title": {} }, "required": ["name"] } }),
+                ok_output(),
+                Value::Null,
+            )],
+            // (b) the path's parameters aren't the template's
+            vec![plan(
+                good_sql,
+                "one",
+                json!({ "path": { "type": "object", "properties": { "todo_id": { "type": "integer" } } }, "body": body }),
+                ok_output(),
+                Value::Null,
+            )],
+            // (c) a name that can't be bound, and a name from two parts
+            vec![plan(
+                good_sql,
+                "one",
+                json!({ "path": path, "body": { "type": "object", "properties": { "2nd": { "type": "string" } } } }),
+                ok_output(),
+                Value::Null,
+            )],
+            vec![plan(
+                good_sql,
+                "one",
+                json!({ "path": path, "body": { "type": "object", "properties": { "id": { "type": "integer" } } } }),
+                ok_output(),
+                Value::Null,
+            )],
+            // (d) `columns` names a column the statement doesn't return
+            vec![plan(
+                good_sql,
+                "one",
+                ok_input(),
+                ok_output(),
+                json!({ "done": "boolean" }),
+            )],
+            // (e) `$row.column` that isn't returned, or on a step of many rows
+            vec![plan(
+                good_sql,
+                "one",
+                ok_input(),
+                json!({ "status": 200, "body": { "done": "$row.done" } }),
+                Value::Null,
+            )],
+            vec![plan(
+                "SELECT id, title FROM todos WHERE id = :id AND owner_id = :auth_user",
+                "many",
+                ok_input(),
+                json!({ "status": 200, "body": { "title": "$row.title" } }),
+                Value::Null,
+            )],
+            // (g) the sample's value written into the SQL
+            vec![plan(
+                "UPDATE todos SET title = 'buy oat milk' WHERE id = :id AND owner_id = :auth_user RETURNING id, title",
+                "one",
+                ok_input(),
+                ok_output(),
+                Value::Null,
+            )],
+            // (h) owned rows and no :auth_user
+            vec![plan(
+                "UPDATE todos SET title = :title WHERE id = :id RETURNING id, title",
+                "one",
+                ok_input(),
+                ok_output(),
+                Value::Null,
+            )],
+            // (i) the caller in an expression of its own
+            vec![plan(
+                "UPDATE todos SET title = :title WHERE id = :id AND :auth_user IS NOT NULL RETURNING id, title",
+                "one",
+                ok_input(),
+                ok_output(),
+                Value::Null,
+            )],
+            // (j) one row by id, without RETURNING and expect one
+            vec![plan(
+                "UPDATE todos SET title = :title WHERE id = :id AND owner_id = :auth_user",
+                "none",
+                ok_input(),
+                json!({ "status": 204, "body": null }),
+                Value::Null,
+            )],
+            vec![plan(
+                good_sql,
+                "optional",
+                ok_input(),
+                ok_output(),
+                Value::Null,
+            )],
+            vec![plan(
+                good_sql,
+                "one",
+                ok_input(),
+                ok_output(),
+                json!({ "title": "json" }),
+            )],
+        ];
+        let p = Scripted::new(turns);
+        let b = brief(json!({
+            "route": { "method": "PATCH", "path": "/todos/{id}" },
+            "sample": { "path": { "id": "3" }, "body": { "title": "buy oat milk" } },
+            "params": ["id", "title", "auth_user"],
+            "policy": { "entity": "todos", "owner_column": "owner_id" }
+        }));
+        let out = prepare(&s, &p, &b).unwrap();
+        assert_eq!(out["outcome"], "plan");
+        assert_eq!(out["steps"][0]["columns"], json!({ "title": "json" }));
+        let said = |turn: usize, what: &str| {
+            let e = error_after(&p, turn);
+            assert!(e.contains(what), "turn {turn}: {e}");
+        };
+        said(
+            0,
+            "`input.path` must be a JSON Schema with \"type\": \"object\"",
+        );
+        said(1, "`input.body.properties.title.type` must be one of");
+        said(
+            2,
+            "`input.body.required` may only name parameters under its properties",
+        );
+        said(
+            3,
+            "must describe exactly the parameters of /todos/{id} (id), and it describes todo_id",
+        );
+        said(4, "`input.body.2nd` can't be bound");
+        said(5, "the parameter id comes from two places");
+        said(
+            6,
+            "names done, which its statement doesn't return (it returns id, title)",
+        );
+        said(7, "step row returns no column done (it returns id, title)");
+        said(8, "needs step row to give a single row");
+        said(9, "the request's value 'buy oat milk' written into its SQL");
+        said(10, "no step binds :auth_user");
+        said(11, "uses the caller in an expression of its own");
+        said(12, "end it with RETURNING");
+        said(13, "set expect: one");
+    }
+
+    #[test]
+    fn a_get_plan_only_reads() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(TODOS).unwrap();
+        op.commit("set up").unwrap();
+        let p = Scripted::new(vec![
+            vec![(
+                "return_plan",
+                json!({ "steps": [{ "name": "rows", "expect": "many",
+                    "sql": "UPDATE todos SET done = 1 WHERE owner_id = :auth_user RETURNING id" }],
+                    "output": { "status": 200, "body": "$rows" } }),
+            )],
+            vec![(
+                "return_plan",
+                json!({ "steps": [{ "name": "rows", "expect": "many",
+                    "sql": "SELECT id, title FROM todos WHERE owner_id = :auth_user" }],
+                    "output": { "status": 200, "body": "$rows" } }),
+            )],
+        ]);
+        let b = brief(
+            json!({ "route": { "method": "GET", "path": "/todos" }, "params": ["auth_user"],
+                              "policy": { "entity": "todos", "owner_column": "owner_id" } }),
+        );
+        assert_eq!(prepare(&s, &p, &b).unwrap()["outcome"], "plan");
+        assert!(error_after(&p, 0).contains("a GET plan may only read"));
     }
 }

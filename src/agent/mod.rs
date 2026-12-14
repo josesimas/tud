@@ -2,6 +2,7 @@
 //! the current operation, and stops at `reply` or `return_query` (for `prepare`, at
 //! `return_plan` or `refuse_plan`).
 
+mod caller;
 mod plan;
 mod tools;
 
@@ -15,7 +16,7 @@ use crate::llm::{Block, Message, Provider, Role, StopReason, Usage};
 use crate::store::{Op, Store};
 use crate::usage::Meter;
 
-pub use plan::{check_plan, is_name};
+pub use plan::{PlanRules, check_plan, is_name};
 
 /// Loads a structured blob into a table, as the `bulk_load` tool does.
 pub fn bulk_load(op: &Op, input: &serde_json::Value) -> Result<String> {
@@ -124,7 +125,7 @@ pub struct Agent<'a> {
     /// Organize only these blobs, not every pending one.
     only: Option<Vec<i64>>,
     /// The names a plan's SQL may bind (`prepare`).
-    params: Vec<String>,
+    rules: PlanRules,
     trace: RefCell<Vec<Call>>,
     /// The command's meter, which also holds it to its budget.
     meter: Option<&'a Meter>,
@@ -141,7 +142,7 @@ impl<'a> Agent<'a> {
             verbose,
             usage: Cell::new(Usage::default()),
             only: None,
-            params: Vec::new(),
+            rules: PlanRules::default(),
             trace: RefCell::new(Vec::new()),
             meter: None,
             quiet: false,
@@ -171,9 +172,9 @@ impl<'a> Agent<'a> {
         self
     }
 
-    /// The names the SQL of a plan may bind. Without this a plan can bind none.
-    pub fn params(mut self, names: Vec<String>) -> Self {
-        self.params = names;
+    /// What the brief holds a plan to: the names it may bind and more (`prepare`).
+    pub fn rules(mut self, rules: PlanRules) -> Self {
+        self.rules = rules;
         self
     }
 
@@ -253,7 +254,7 @@ impl<'a> Agent<'a> {
                 if self.verbose {
                     eprintln!("tud> {name} {}", abbreviate(&input.to_string(), 400));
                 }
-                let called = tools::call(op, mode, &name, &input, only, &self.params);
+                let called = tools::call(op, mode, &name, &input, only, &self.rules);
                 let (content, is_error) = match called {
                     Ok(tools::Step::Continue(s)) => (s, false),
                     Ok(tools::Step::Done(o)) => {
@@ -310,6 +311,7 @@ impl<'a> Agent<'a> {
             "model": name(model),
             "input_tokens": u.input_tokens,
             "cached_input_tokens": u.cached_input_tokens,
+            "cache_write_input_tokens": u.cache_write_input_tokens,
             "output_tokens": u.output_tokens,
             "turns": turns,
             "ms": took.as_millis() as u64,

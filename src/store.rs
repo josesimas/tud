@@ -203,8 +203,12 @@ pub struct StepInfo {
     pub writes: BTreeSet<String>,
     /// How many columns each row it returns has (0: it returns no rows).
     pub columns: usize,
+    /// The names of those columns.
+    pub names: Vec<String>,
     /// The parameters it binds, as written (`:title`, `?`, `@x`), without repeats.
     pub params: Vec<String>,
+    /// It only reads.
+    pub read_only: bool,
 }
 
 /// A cache entry as stored; `cache.rs` decides whether it still holds.
@@ -551,27 +555,30 @@ impl Store {
                     params.push(name);
                 }
             }
-            let columns = stmt.column_count();
+            let names: Vec<String> = stmt.column_names().map(|n| n.to_string()).collect();
+            let read_only = stmt.readonly();
             drop(stmt);
             // Preparing what follows is how SQLite says whether anything does.
             if batch.next()?.is_some() {
                 bail!("more than one statement; a step is exactly one");
             }
-            Ok((columns, params))
+            Ok((names, params, read_only))
         });
         let reads =
             std::mem::replace(&mut *self.reads.lock().unwrap(), outer_reads).unwrap_or_default();
         let writes =
             std::mem::replace(&mut *self.writes.lock().unwrap(), outer_writes).unwrap_or_default();
-        let (columns, params) = prepared?;
+        let (names, params, read_only) = prepared?;
         if self.ddl_seen.load(Ordering::SeqCst) {
             bail!("a step can't change the schema");
         }
         Ok(StepInfo {
             reads,
             writes,
-            columns,
+            columns: names.len(),
+            names,
             params,
+            read_only,
         })
     }
 
@@ -959,6 +966,15 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Whether `table` has a column named `column`.
+    pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE",
+            [table, column],
+            |r| r.get::<_, i64>(0),
+        )? > 0)
     }
 
     /// Whether TLB's `users` view is here.
@@ -1524,6 +1540,60 @@ impl<'s> Op<'s> {
 
     /// From now on, refuses any schema change that isn't additive (creating a table, adding a
     /// column, creating an index) at the moment it is tried.
+    /// The tables this operation has created so far.
+    pub fn created_tables(&self) -> Result<Vec<String>> {
+        let Some(before) = &self.before else {
+            return Ok(Vec::new());
+        };
+        let now = schema_now(&self.store.conn, self.store.users_reserved())?;
+        Ok(now
+            .iter()
+            .filter(|(key, o)| o.kind == "table" && !before.contains_key(*key))
+            .map(|(_, o)| o.name.clone())
+            .collect())
+    }
+
+    /// Refuses a foreign key, in a table just made or changed, that points at a view or at one
+    /// of TLB's tables: SQLite refuses every insert through such a key. `before` are the table
+    /// definitions before the statement.
+    fn check_references(&self, before: &BTreeMap<String, Option<String>>) -> Result<()> {
+        let conn = &self.store.conn;
+        let views: BTreeSet<String> = {
+            let mut stmt =
+                conn.prepare("SELECT lower(name) FROM sqlite_master WHERE type = 'view'")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let users = self.store.users_reserved();
+        for (table, sql) in table_definitions(conn)? {
+            if is_internal(&table) || before.get(&table) == Some(&sql) {
+                continue;
+            }
+            let mut stmt =
+                conn.prepare("SELECT \"table\", \"from\" FROM pragma_foreign_key_list(?1)")?;
+            let keys: Vec<(String, String)> = stmt
+                .query_map([&table], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (target, column) in keys {
+                let lower = target.to_lowercase();
+                if views.contains(&lower) || reserved(&lower, users) {
+                    let what = match is_tlb(&target) {
+                        true => "one of the backend's own tables",
+                        false => "a view",
+                    };
+                    bail!(
+                        "{table}.{column} can't be a foreign key to {target}: it is {what}, and \
+                         SQLite refuses every insert through a foreign key that points at one. \
+                         Declare {column} as a plain INTEGER column with no REFERENCES clause \
+                         (for the owner: owner_id INTEGER NOT NULL); the backend fills and \
+                         checks it."
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn additive_only(&self) {
         self.additive_only.set(true);
     }
@@ -1569,6 +1639,7 @@ impl<'s> Op<'s> {
         let conn = &self.store.conn;
         let before: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
         let reserved = reserved_objects(conn, self.store.users_reserved())?;
+        let tables = table_definitions(conn)?;
         let shape = match self.additive_only.get() {
             true => Some(schema_now(conn, self.store.users_reserved())?),
             false => None,
@@ -1597,6 +1668,9 @@ impl<'s> Op<'s> {
                         "`users` and `_tlb_*` belong to the backend that shares this database; \
                          nothing can be created, renamed or changed under those names"
                     );
+                }
+                if self.store.ddl_seen.load(Ordering::SeqCst) {
+                    self.check_references(&tables)?;
                 }
                 if let Some(shape) = &shape {
                     let dropped = self.store.watch.dropped.lock().unwrap().clone();
@@ -2133,6 +2207,14 @@ fn schema_now(conn: &Connection, users: bool) -> Result<Schema> {
         );
     }
     Ok(out)
+}
+
+/// Every table's definition, by name.
+fn table_definitions(conn: &Connection) -> Result<BTreeMap<String, Option<String>>> {
+    let mut stmt = conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'")?;
+    Ok(stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The objects named like TLB's (`users`, `_tlb_*`), with their definitions.

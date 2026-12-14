@@ -21,15 +21,54 @@ pub fn is_name(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Checks a plan against the schema as it is now and gives it back in the shape `prepare`
-/// returns: `steps`, `input`, `output`, and `tables` as SQLite reports them. `params` are the
-/// only names a step may bind. A checked plan can be checked again.
-pub fn check_plan(store: &Store, plan: &Json, params: &[String]) -> Result<Json> {
+/// What the brief holds a plan to, beyond the schema.
+#[derive(Debug, Clone, Default)]
+pub struct PlanRules {
+    /// The only names a step may bind.
+    pub params: Vec<String>,
+    /// The route's method, in capitals, and its path template (`/todos/{id}`).
+    pub method: String,
+    pub path: String,
+    /// The column that says whose a row is, when the entity's rows belong to callers.
+    pub owner_column: Option<String>,
+    /// The text values of the request's sample (its query and body), which must not be
+    /// written into the SQL.
+    pub samples: Vec<String>,
+}
+
+impl PlanRules {
+    /// The parameters of the path template, in order: `id` for `/todos/{id}`.
+    fn path_params(&self) -> Vec<String> {
+        self.path
+            .split('/')
+            .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+            .map(String::from)
+            .collect()
+    }
+}
+
+/// The JSON Schema types.
+const TYPES: &[&str] = &[
+    "object", "array", "string", "integer", "number", "boolean", "null",
+];
+
+/// Checks a plan against the schema as it is now and against the brief, and gives it back in
+/// the shape `prepare` returns: `steps`, `input`, `output`, and `tables` as SQLite reports them.
+/// `created` are the tables the compilation made. These are the checks of the backend's that
+/// need no rows and no policy beyond the brief, so a plan that would fail them there is sent
+/// back to the model now. A checked plan can be checked again.
+pub fn check_plan(
+    store: &Store,
+    plan: &Json,
+    rules: &PlanRules,
+    created: &[String],
+) -> Result<Json> {
+    let params = &rules.params;
     let steps = plan["steps"]
         .as_array()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("`steps` must be an array with at least one step"))?;
-    let allowed = || match params {
+    let allowed = || match params.as_slice() {
         [] => "none are available".to_string(),
         _ => format!(
             "available: {}",
@@ -40,9 +79,13 @@ pub fn check_plan(store: &Store, plan: &Json, params: &[String]) -> Result<Json>
                 .join(", ")
         ),
     };
+    let path_params = rules.path_params();
     let mut names: Vec<&str> = Vec::new();
     let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
     let mut checked = Vec::new();
+    // What the output may refer to: each step's expectation and columns.
+    let mut given: Vec<(&str, &str, Vec<String>)> = Vec::new();
+    let mut binds_caller = false;
     for (i, step) in steps.iter().enumerate() {
         let name = step["name"]
             .as_str()
@@ -84,18 +127,76 @@ pub fn check_plan(store: &Store, plan: &Json, params: &[String]) -> Result<Json>
                 ),
             }
         }
+        binds_caller |= info.params.iter().any(|p| p == ":auth_user");
         if expect != "none" && info.columns == 0 {
             bail!(
                 "step {name} expects `{expect}` but its statement returns no rows; add RETURNING, \
                  or set `expect` to none"
             );
         }
+        if rules.method == "GET" && !info.read_only {
+            bail!(
+                "step {name} changes data, and a GET plan may only read: write a SELECT, or \
+                 refuse the route if it can't be served by reading"
+            );
+        }
+        if let Err(at) = super::caller::caller_uses_sql(sql) {
+            bail!(
+                "step {name} uses the caller in an expression of its own ({at}); a plan may only \
+                 compare the caller with a column (owner_id = :auth_user), test it against a \
+                 subquery (:auth_user IN (SELECT ...)) or store it as a value (VALUES, SET col = \
+                 :auth_user, a selected column). Never compare it with a literal, test it for \
+                 NULL, or put it in CAST, typeof, coalesce, arithmetic, LIKE or CASE: who may do \
+                 more is the backend's policy to say"
+            );
+        }
+        if super::caller::addresses_one_row(sql, &path_params)
+            && !(super::caller::returns_rows(sql) && expect == "one")
+        {
+            bail!(
+                "step {name} changes or removes one row named by its id: end it with RETURNING \
+                 (at least id) and set expect: one, so that a row that isn't there, or isn't the \
+                 caller's, is answered 404"
+            );
+        }
+        for value in rules.samples.iter().filter(|v| v.chars().count() >= 3) {
+            let literal = format!("'{}'", value.replace('\'', "''"));
+            if sql.contains(&literal) {
+                bail!(
+                    "step {name} has the request's value {literal} written into its SQL: bind \
+                     it as a parameter (:name) instead, since every later caller would get it"
+                );
+            }
+        }
+        let mut out = json!({ "name": name, "sql": sql, "expect": expect });
+        match &step["columns"] {
+            Json::Null => {}
+            Json::Object(columns) => {
+                for (column, as_type) in columns {
+                    if !info.names.contains(column) {
+                        bail!(
+                            "step {name}: `columns` names {column}, which its statement doesn't \
+                             return (it returns {})",
+                            info.names.join(", ")
+                        );
+                    }
+                    if !matches!(as_type.as_str(), Some("boolean") | Some("json")) {
+                        bail!("step {name}: `columns.{column}` is boolean or json");
+                    }
+                }
+                out["columns"] = step["columns"].clone();
+            }
+            _ => bail!("step {name}: `columns` is an object such as {{\"done\": \"boolean\"}}"),
+        }
         reads.extend(info.reads);
         writes.extend(info.writes);
-        checked.push(json!({ "name": name, "sql": sql, "expect": expect }));
+        given.push((name, expect, info.names));
+        checked.push(out);
     }
 
     let mut input = Map::new();
+    // Each parameter comes from one place: the path's are the route template's.
+    let mut sources: BTreeSet<String> = path_params.iter().cloned().collect();
     match &plan["input"] {
         Json::Null => {}
         Json::Object(parts) => {
@@ -106,15 +207,42 @@ pub fn check_plan(store: &Store, plan: &Json, params: &[String]) -> Result<Json>
                 if schema.is_null() {
                     continue;
                 }
-                if !schema.is_object() {
-                    bail!("`input.{part}` must be a JSON Schema object");
-                }
-                // Who is calling comes from the server, never from the request.
-                if let Some(p) = schema["properties"]
+                check_schema(part, schema)?;
+                let properties: Vec<&String> = schema["properties"]
                     .as_object()
-                    .and_then(|props| props.keys().find(|k| k.starts_with("auth_")))
-                {
+                    .map(|p| p.keys().collect())
+                    .unwrap_or_default();
+                // Who is calling comes from the server, never from the request.
+                if let Some(p) = properties.iter().find(|k| k.starts_with("auth_")) {
                     bail!("`input.{part}` declares {p}; auth_ values never come from the client");
+                }
+                if part == "path" {
+                    let declared: BTreeSet<&str> = properties.iter().map(|p| p.as_str()).collect();
+                    let template: BTreeSet<&str> = path_params.iter().map(String::as_str).collect();
+                    if declared != template {
+                        bail!(
+                            "`input.path` must describe exactly the parameters of {} ({}), and it \
+                             describes {}",
+                            rules.path,
+                            names_or_none(template.iter().copied()),
+                            names_or_none(declared.iter().copied())
+                        );
+                    }
+                } else {
+                    for p in properties {
+                        if !is_name(p) {
+                            bail!(
+                                "`input.{part}.{p}` can't be bound: name it with letters, digits \
+                                 and _, not starting with a digit"
+                            );
+                        }
+                        if !sources.insert(p.clone()) {
+                            bail!(
+                                "the parameter {p} comes from two places (`input.{part}` and \
+                                 another part or the path); give it one"
+                            );
+                        }
+                    }
                 }
                 input.insert(part.clone(), schema.clone());
             }
@@ -127,7 +255,35 @@ pub fn check_plan(store: &Store, plan: &Json, params: &[String]) -> Result<Json>
         .filter(|s| (100..600).contains(s))
         .ok_or_else(|| anyhow!("`output.status` must be an HTTP status code"))?;
     let body = plan["output"].get("body").cloned().unwrap_or(Json::Null);
-    check_references(&body, &names)?;
+    check_references(&body, &given)?;
+
+    if let Some(owner) = &rules.owner_column {
+        for table in created {
+            if !store.has_column(table, owner)? {
+                bail!(
+                    "table {table}, made by this compilation, has no {owner} column. Every table \
+                     that holds the entity's rows or rows that belong to them (lines, items, \
+                     children) says whose each row is: add it with ALTER TABLE {table} ADD COLUMN \
+                     {owner} INTEGER, stamp it with :auth_user in every INSERT and filter on \
+                     {owner} = :auth_user in every statement that reads or changes {table}"
+                );
+            }
+        }
+        let touched = reads.iter().chain(&writes);
+        let mut owned = Vec::new();
+        for table in touched {
+            if store.has_column(table, owner)? {
+                owned.push(table.clone());
+            }
+        }
+        if let (Some(table), false) = (owned.first(), binds_caller) {
+            bail!(
+                "the rows of {table} belong to callers (column {owner}), and no step binds \
+                 :auth_user: filter every read and change of them on {owner} = :auth_user, and \
+                 stamp {owner} with :auth_user on insert"
+            );
+        }
+    }
 
     // A table that is written is listed once, under writes.
     let reads: Vec<&String> = reads.difference(&writes).collect();
@@ -139,19 +295,107 @@ pub fn check_plan(store: &Store, plan: &Json, params: &[String]) -> Result<Json>
     }))
 }
 
-/// In the output body a string starting with `$` stands for a step's result (`$row`,
-/// `$row.id`): each must name a step.
-fn check_references(body: &Json, steps: &[&str]) -> Result<()> {
+fn names_or_none<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    match names.is_empty() {
+        true => "none".into(),
+        false => names.join(", "),
+    }
+}
+
+/// A part of `input` is a JSON Schema of an object: `type: object`, its parameters under
+/// `properties`, each a schema, and `required` naming some of them.
+fn check_schema(part: &str, schema: &Json) -> Result<()> {
+    let example = "{\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\"}}, \
+                   \"required\": [\"id\"]}";
+    if !schema.is_object() || schema["type"] != "object" {
+        bail!(
+            "`input.{part}` must be a JSON Schema with \"type\": \"object\" and its parameters \
+             under \"properties\", such as {example}"
+        );
+    }
+    let properties = match &schema["properties"] {
+        Json::Null => Map::new(),
+        Json::Object(p) => p.clone(),
+        _ => bail!("`input.{part}.properties` must be an object of schemas, such as {example}"),
+    };
+    for (name, property) in &properties {
+        if !property.is_object() {
+            bail!(
+                "`input.{part}.properties.{name}` must be a schema, such as {{\"type\": \"string\"}}"
+            );
+        }
+        let known = |t: &Json| t.as_str().is_some_and(|t| TYPES.contains(&t));
+        let ok = match &property["type"] {
+            Json::Null => true,
+            Json::Array(types) => types.iter().all(known),
+            t => known(t),
+        };
+        if !ok {
+            bail!(
+                "`input.{part}.properties.{name}.type` must be one of {} (or a list of them)",
+                TYPES.join(", ")
+            );
+        }
+    }
+    match &schema["required"] {
+        Json::Null => {}
+        Json::Array(names) => {
+            for n in names {
+                match n.as_str() {
+                    Some(n) if properties.contains_key(n) => {}
+                    _ => bail!(
+                        "`input.{part}.required` may only name parameters under its properties, \
+                         not {n}"
+                    ),
+                }
+            }
+        }
+        _ => bail!("`input.{part}.required` must be a list of parameter names"),
+    }
+    if !matches!(
+        schema["additionalProperties"],
+        Json::Null | Json::Bool(_) | Json::Object(_)
+    ) {
+        bail!("`input.{part}.additionalProperties` must be true, false or a schema");
+    }
+    Ok(())
+}
+
+/// In the output body a string starting with `$` stands for a step's result (`$row`) or one
+/// column of a single-row step (`$row.id`): each must name a step, and a column it returns.
+fn check_references(body: &Json, steps: &[(&str, &str, Vec<String>)]) -> Result<()> {
     match body {
         Json::String(s) => {
-            if let Some(rest) = s.strip_prefix('$') {
-                let end = rest
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(rest.len());
-                if !steps.contains(&&rest[..end]) {
+            let Some(rest) = s.strip_prefix('$').filter(|r| !r.starts_with('$')) else {
+                return Ok(());
+            };
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            let Some((_, expect, columns)) = steps.iter().find(|(n, _, _)| *n == name) else {
+                bail!(
+                    "`output.body` refers to {s}, but the steps are {}",
+                    steps
+                        .iter()
+                        .map(|(n, _, _)| *n)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            if let Some(column) = rest[end..].strip_prefix('.') {
+                if !matches!(*expect, "one" | "optional") {
                     bail!(
-                        "`output.body` refers to {s}, but the steps are {}",
-                        steps.join(", ")
+                        "`output.body` refers to {s}, which needs step {name} to give a single \
+                         row (expect one or optional); use ${name} for all its rows"
+                    );
+                }
+                if !columns.iter().any(|c| c == column) {
+                    bail!(
+                        "`output.body` refers to {s}, and step {name} returns no column {column} \
+                         (it returns {})",
+                        names_or_none(columns.iter().map(String::as_str))
                     );
                 }
             }
