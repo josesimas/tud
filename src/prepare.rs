@@ -894,6 +894,54 @@ pub mod tests {
     }
 
     #[test]
+    fn a_schema_statement_cannot_copy_rows_into_a_table() {
+        let (_d, s) = store_with_tlb();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(TODOS).unwrap();
+        op.execute("INSERT INTO todos (title, owner_id) VALUES ('secret plan', '2')")
+            .unwrap();
+        op.commit("set up").unwrap();
+        let by_id = "SELECT id, title FROM todos WHERE id = :id AND owner_id = :auth_user";
+        let p = Scripted::new(vec![
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TABLE stolen AS SELECT id, email FROM users" }),
+            )],
+            // Empty or not depending on another user's rows: a bit about them either way.
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TABLE probe AS SELECT id FROM todos WHERE owner_id = '2' AND title LIKE 's%'" }),
+            )],
+            vec![(
+                "sql_execute",
+                json!({ "sql": "CREATE TEMP TABLE stolen AS SELECT * FROM todos" }),
+            )],
+            vec![(
+                "return_plan",
+                json!({
+                    "steps": [{ "name": "row", "sql": by_id, "expect": "one" }],
+                    "output": { "status": 200, "body": "$row" }
+                }),
+            )],
+        ]);
+        let b = brief(json!({
+            "route": { "method": "GET", "path": "/todos/{id}" },
+            "params": ["id", "auth_user"]
+        }));
+        let plan = prepare(&s, &p, &b).unwrap();
+        assert_eq!(plan["ddl"], json!([]));
+        for turn in 0..3 {
+            let e = error_after(&p, turn);
+            assert!(e.contains("may not read or copy rows"), "turn {turn}: {e}");
+        }
+        assert_eq!(s.user_tables().unwrap(), ["todos"]);
+        let temp = s
+            .query("SELECT name FROM sqlite_temp_master", None)
+            .unwrap();
+        assert!(temp.rows.is_empty());
+    }
+
+    #[test]
     fn a_users_route_is_refused_rather_than_made_into_a_table() {
         let (_d, s) = store_with_tlb();
         let p = Scripted::new(vec![

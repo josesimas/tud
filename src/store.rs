@@ -172,7 +172,19 @@ struct Watch {
     refused: Mutex<Option<String>>,
     /// `users` is TLB's view (or will be): nothing else may take the name.
     users: AtomicBool,
+    /// While set (schema-only SQL), a guarded statement may read no user table except the one
+    /// its own schema change is about, and may make nothing temporary.
+    schema_only: AtomicBool,
+    /// The tables the statement being prepared creates, alters or indexes, as SQLite named
+    /// them to the authorizer. Emptied before each statement.
+    targets: Mutex<BTreeSet<String>>,
+    /// Why a schema-only statement was refused, if it was for reading or copying rows.
+    schema_refused: Mutex<Option<String>>,
 }
+
+/// The refusal for schema-only SQL that reads or copies rows.
+const NO_ROW_COPY: &str = "schema statements may not read or copy rows; create the table empty \
+    (CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, ...)) and use sql_query to look at rows";
 
 pub struct Store {
     conn: Connection,
@@ -511,6 +523,33 @@ impl Store {
                  served by the backend itself, so refuse it (reason unsupported)"
             ))),
             (out, _) => out,
+        }
+    }
+
+    /// Runs schema-only SQL (already under the guard) one statement at a time, so that what a
+    /// statement may read is decided by that statement's own schema change alone.
+    fn run_schema_batch(&self, sql: &str) -> Result<()> {
+        use rusqlite::fallible_iterator::FallibleIterator;
+        *self.watch.schema_refused.lock().unwrap() = None;
+        self.watch.schema_only.store(true, Ordering::SeqCst);
+        let run = || -> rusqlite::Result<()> {
+            let mut batch = rusqlite::Batch::new(&self.conn, sql);
+            loop {
+                self.watch.targets.lock().unwrap().clear();
+                let Some(mut stmt) = batch.next()? else {
+                    return Ok(());
+                };
+                // One step, as `execute_batch` does.
+                stmt.raw_query().next()?;
+            }
+        };
+        let out = run();
+        self.watch.schema_only.store(false, Ordering::SeqCst);
+        self.watch.targets.lock().unwrap().clear();
+        let refused = self.watch.schema_refused.lock().unwrap().take();
+        match (out, refused) {
+            (Err(e), Some(why)) => Err(anyhow::Error::from(e).context(why)),
+            (out, _) => Ok(out?),
         }
     }
 
@@ -1644,16 +1683,20 @@ impl<'s> Op<'s> {
             true => Some(schema_now(conn, self.store.users_reserved())?),
             false => None,
         };
+        let roots = match schema_only {
+            true => table_roots(conn)?,
+            false => BTreeSet::new(),
+        };
         conn.execute_batch("SAVEPOINT tud_stmt")?;
         self.store.ddl_seen.store(false, Ordering::SeqCst);
         self.store.watch.dropped.lock().unwrap().clear();
         let result = self
             .store
-            .guarded(|| Ok(conn.execute_batch(sql)?))
+            .guarded(|| match schema_only {
+                false => Ok(conn.execute_batch(sql)?),
+                true => self.store.run_schema_batch(sql),
+            })
             .and_then(|_| {
-                if self.store.ddl_seen.load(Ordering::SeqCst) {
-                    check_primary_keys(self.store)?;
-                }
                 let changed: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
                 if schema_only && changed != before {
                     bail!(
@@ -1661,6 +1704,22 @@ impl<'s> Op<'s> {
                          would have changed",
                         changed - before
                     );
+                }
+                // A table that wasn't there before must be empty: the schema can't bring rows
+                // (CREATE TABLE ... AS SELECT adds them without counting as a change).
+                if schema_only {
+                    for (name, root) in table_roots(conn)?.difference(&roots) {
+                        if is_internal(name) || roots.iter().any(|(_, r)| r == root) {
+                            continue;
+                        }
+                        let sql = format!("SELECT EXISTS (SELECT 1 FROM {})", quote_ident(name));
+                        if conn.query_row(&sql, [], |r| r.get::<_, bool>(0))? {
+                            bail!("{NO_ROW_COPY} ({name} would have rows)");
+                        }
+                    }
+                }
+                if self.store.ddl_seen.load(Ordering::SeqCst) {
+                    check_primary_keys(self.store)?;
                 }
                 // A rename can make a name the authorizer never saw.
                 if reserved_objects(conn, self.store.users_reserved())? != reserved {
@@ -2210,6 +2269,15 @@ fn schema_now(conn: &Connection, users: bool) -> Result<Schema> {
 }
 
 /// Every table's definition, by name.
+/// Every table with the page its rows start on, which a rename keeps.
+fn table_roots(conn: &Connection) -> Result<BTreeSet<(String, i64)>> {
+    let mut stmt = conn.prepare("SELECT name, rootpage FROM sqlite_master WHERE type = 'table'")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn table_definitions(conn: &Connection) -> Result<BTreeMap<String, Option<String>>> {
     let mut stmt = conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'")?;
     Ok(stmt
@@ -2462,6 +2530,47 @@ fn authorize(
     };
     let users = watch.users.load(Ordering::SeqCst);
     let internal_write = |t: &str| t.starts_with("_tud_");
+    // Schema-only SQL: a schema change reads SQLite's own tables, the new table itself (CHECK,
+    // generated columns) and the table an index is made on, and nothing else. Anything more
+    // (CREATE TABLE ... AS SELECT, a bare SELECT) would read rows, so it is refused, whatever
+    // it then does with them. TLB's tables are covered too, even through the `users` view.
+    if watch.schema_only.load(Ordering::SeqCst) {
+        let schema_refuse = |why: String| {
+            *watch.schema_refused.lock().unwrap() = Some(why);
+            Authorization::Deny
+        };
+        match ctx.action {
+            CreateTable { table_name }
+            | AlterTable { table_name, .. }
+            | CreateIndex { table_name, .. } => {
+                watch
+                    .targets
+                    .lock()
+                    .unwrap()
+                    .insert(table_name.to_lowercase());
+            }
+            Read { table_name, .. }
+                if !table_name.to_lowercase().starts_with("sqlite_")
+                    && !watch
+                        .targets
+                        .lock()
+                        .unwrap()
+                        .contains(&table_name.to_lowercase()) =>
+            {
+                return schema_refuse(format!("{NO_ROW_COPY} (it reads {table_name})"));
+            }
+            CreateTempTable { .. }
+            | CreateTempIndex { .. }
+            | CreateTempView { .. }
+            | CreateTempTrigger { .. } => {
+                return schema_refuse(format!(
+                    "{NO_ROW_COPY}; nothing TEMP either: a temporary object outlives the \
+                     operation and isn't undone"
+                ));
+            }
+            _ => {}
+        }
+    }
     match ctx.action {
         // TLB's tables are read only through its `users` view, and only the columns the view
         // itself reads (a CTE named `users` looks the same to SQLite). A read of no column (a
@@ -3609,5 +3718,125 @@ mod tests {
         assert!(file.exists());
         op.commit("ok").unwrap();
         assert!(!file.exists(), "no schema change, so it isn't kept");
+    }
+
+    #[test]
+    fn schema_statements_cannot_read_or_copy_rows() {
+        let (_d, s) = store();
+        seed(&s);
+        for additive in [false, true] {
+            let op = s.begin_op("prepare", "x", true).unwrap();
+            if additive {
+                op.additive_only();
+            }
+            let refused = |sql: &str| {
+                let e = format!("{:#}", op.execute_schema(sql).unwrap_err());
+                assert!(e.contains("may not read or copy rows"), "{sql}: {e}");
+            };
+            // Copying rows into a new table, kept or temporary, whatever the condition.
+            refused("CREATE TABLE c AS SELECT * FROM employees");
+            refused("CREATE TABLE c AS SELECT * FROM employees WHERE name LIKE 'Z%'");
+            refused("CREATE TEMP TABLE c AS SELECT * FROM employees");
+            refused("CREATE TEMP TABLE c AS SELECT * FROM employees WHERE 0");
+            refused(
+                "CREATE TABLE c (id INTEGER PRIMARY KEY);
+                 CREATE TABLE d AS SELECT id FROM employees WHERE id > (SELECT count(*) FROM c)",
+            );
+            // Reading the table an index is made on doesn't let the same batch copy it.
+            refused(
+                "CREATE INDEX employees_name ON employees(name);
+                 CREATE TABLE c AS SELECT * FROM employees",
+            );
+            refused("WITH q AS (SELECT name FROM employees) SELECT * FROM q");
+            refused("CREATE TABLE c AS SELECT 1 AS id");
+            // No temporary objects: they would outlive the operation and aren't undone.
+            refused("CREATE TEMP TABLE t (id INTEGER PRIMARY KEY)");
+            refused("CREATE TEMP VIEW v AS SELECT 1");
+            assert_eq!(
+                s.query("SELECT name FROM sqlite_temp_master", None)
+                    .unwrap()
+                    .rows
+                    .len(),
+                0
+            );
+
+            // What a schema change needs from SQLite is still allowed.
+            op.execute_schema(
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                     body TEXT NOT NULL DEFAULT 'x' CHECK (body <> ''),
+                                     len INTEGER GENERATED ALWAYS AS (length(body)),
+                                     employee_id INTEGER REFERENCES employees(id));
+                 ALTER TABLE employees ADD COLUMN team TEXT DEFAULT 'none';
+                 CREATE INDEX employees_team ON employees(team);
+                 CREATE UNIQUE INDEX notes_body ON notes(lower(body)) WHERE body IS NOT NULL",
+            )
+            .unwrap();
+            if !additive {
+                op.execute_schema(
+                    "ALTER TABLE notes RENAME COLUMN body TO text;
+                     ALTER TABLE employees RENAME TO staff;
+                     ALTER TABLE staff RENAME TO employees",
+                )
+                .unwrap();
+            }
+            op.rollback("x").unwrap();
+        }
+        assert_eq!(s.user_tables().unwrap(), ["employees"]);
+    }
+
+    /// The other ways schema-only SQL might move or read rows, and what stops each.
+    #[test]
+    fn schema_statements_cannot_move_rows_any_other_way() {
+        let (_d, s) = store();
+        seed(&s);
+        let op = s.begin_op("prepare", "x", true).unwrap();
+        let refused = |sql: &str, why: &str| {
+            let e = format!("{:#}", op.execute_schema(sql).unwrap_err());
+            assert!(e.contains(why), "{sql}: {e}");
+        };
+        let copy = "may not read or copy rows";
+        // Rows written: total_changes moves (and the read is refused first).
+        refused(
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, n TEXT); INSERT INTO c SELECT * FROM employees",
+            copy,
+        );
+        refused(
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, n TEXT); INSERT INTO c VALUES (1, 'x')",
+            "not change rows",
+        );
+        // SQLite itself allows no subquery in a column default, CHECK, generated column or
+        // partial index.
+        refused(
+            "ALTER TABLE employees ADD COLUMN z TEXT DEFAULT ((SELECT max(name) FROM employees))",
+            "not constant",
+        );
+        refused(
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, n TEXT CHECK (n IN (SELECT name FROM employees)))",
+            "subqueries prohibited",
+        );
+        refused(
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, m TEXT GENERATED ALWAYS AS ((SELECT 1)))",
+            "subqueries prohibited",
+        );
+        refused(
+            "CREATE INDEX ci ON employees(name) WHERE name IN (SELECT name FROM employees)",
+            "subqueries prohibited",
+        );
+        // The guard refuses triggers, ATTACH and writable pragmas in every mode; VACUUM can't
+        // run inside the operation's transaction.
+        refused(
+            "CREATE TRIGGER ct AFTER INSERT ON employees BEGIN UPDATE employees SET name = 'x'; END",
+            "not authorized",
+        );
+        refused("ATTACH 'x.db' AS x", "not authorized");
+        refused("PRAGMA writable_schema = 1", "not authorized");
+        refused("VACUUM INTO 'x.db'", "VACUUM");
+        // A view stores a query, not rows; it is allowed, and reading it later is guarded
+        // like reading its tables.
+        op.execute_schema("CREATE VIEW v AS SELECT * FROM employees")
+            .unwrap();
+        op.rollback("x").unwrap();
+        assert_eq!(s.user_tables().unwrap(), ["employees"]);
+        assert_eq!(names(&s).len(), 3);
     }
 }
