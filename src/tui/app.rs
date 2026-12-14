@@ -6,7 +6,7 @@ use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
-use crate::config::{LlmConfig, ProviderKind, Workspace};
+use crate::config::{COMPILE_FILE, CompileModels, LlmConfig, ProviderKind, Workspace};
 use crate::logins::{self, Active, Login, LoginChange, Logins};
 use crate::store::{CacheRow, OpInfo, Store};
 use crate::{agent, cache, llm};
@@ -59,6 +59,8 @@ impl Field {
 pub enum Submit {
     Add(ProviderKind),
     Edit(String),
+    /// The compile models (`~/.tud/compile.toml`).
+    Compile,
 }
 
 /// What a picker's choice is for.
@@ -278,6 +280,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.step(-1_000_000),
             KeyCode::End | KeyCode::Char('G') => self.step(1_000_000),
             code => match self.tab {
+                OVERVIEW => self.overview_key(code),
                 LOGINS => self.logins_key(code),
                 HISTORY => self.history_key(code),
                 CACHE => self.cache_key(code),
@@ -601,7 +604,42 @@ impl App {
                 }
                 Ok(format!("Saved {name}"))
             }
+            Submit::Compile => self.save_compile(fields),
         }
+    }
+
+    /// Where the compile models are kept: beside the logins file.
+    pub fn compile_path(&self) -> std::path::PathBuf {
+        self.logins
+            .path()
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(COMPILE_FILE)
+    }
+
+    /// The compile models as saved, else a fresh install's.
+    pub fn compile_models(&self) -> Result<CompileModels> {
+        Ok(CompileModels::load(&self.compile_path())?.unwrap_or_else(CompileModels::defaults))
+    }
+
+    fn overview_key(&mut self, code: KeyCode) {
+        if code != KeyCode::Char('p') {
+            return;
+        }
+        match self.compile_models() {
+            Ok(c) => self.modal = Some(compile_form(&c)),
+            Err(e) => self.fail(format!("{e:#}")),
+        }
+    }
+
+    fn save_compile(&mut self, fields: &[Field]) -> Result<String> {
+        let c = CompileModels::from_input(&fields[0].value, &fields[1].value)?;
+        c.save(&self.compile_path())?;
+        Ok(format!(
+            "Compiling on {}, failover {}. Restart `tud serve --root` to use them",
+            c.model,
+            c.failover.as_deref().unwrap_or("none")
+        ))
     }
 
     fn set_model(&mut self, login: &str, model: &str) -> Result<String> {
@@ -764,6 +802,29 @@ impl App {
                 None
             }
         }
+    }
+}
+
+/// The form for the compile models.
+fn compile_form(c: &CompileModels) -> Modal {
+    Modal::Form {
+        title: "Compile models (tud serve --root, prepare)".into(),
+        fields: vec![
+            Field::text(
+                "Compile model",
+                &c.model,
+                "every compilation starts on this one",
+            ),
+            Field::text(
+                "Failover model",
+                c.failover.as_deref().unwrap_or("none"),
+                "a second attempt the host asks for; none: no failover",
+            ),
+        ],
+        focus: 0,
+        submit: Submit::Compile,
+        error: None,
+        shown: false,
     }
 }
 
@@ -1005,5 +1066,61 @@ pub mod tests {
         let (msg, err) = a.status.clone().unwrap();
         assert!(!err, "{msg}");
         assert_eq!(a.db.as_ref().unwrap().ops.len(), 2);
+    }
+
+    #[test]
+    fn the_compile_models_are_seen_and_changed_on_the_overview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path(), true);
+        let path = dir.path().join("home").join(COMPILE_FILE);
+        assert_eq!(a.compile_path(), path);
+        // Nothing saved yet: a fresh install's.
+        assert_eq!(a.compile_models().unwrap(), CompileModels::defaults());
+        press(&mut a, KeyCode::Char('p'));
+        let Some(Modal::Form { fields, .. }) = &a.modal else {
+            panic!("expected the form")
+        };
+        assert_eq!(fields[0].value, "claude-haiku-5-5");
+        assert_eq!(fields[1].value, "claude-sonnet-5-5");
+
+        // The failover can't be the compile model; the form stays open and says why.
+        press(&mut a, KeyCode::Down);
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        typed(&mut a, "claude-haiku-5-5");
+        press(&mut a, KeyCode::Enter);
+        let Some(Modal::Form { error, .. }) = &a.modal else {
+            panic!("the form should still be open")
+        };
+        assert!(error.as_deref().unwrap().contains("differ"), "{error:?}");
+        assert!(!path.exists());
+        // An empty compile model isn't taken either.
+        press(&mut a, KeyCode::Up);
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        press(&mut a, KeyCode::Enter);
+        assert!(
+            matches!(&a.modal, Some(Modal::Form { error: Some(e), .. }) if e.contains("empty"))
+        );
+
+        typed(&mut a, "claude-sonnet-5-5");
+        press(&mut a, KeyCode::Down);
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        typed(&mut a, "none");
+        press(&mut a, KeyCode::Enter);
+        assert!(a.modal.is_none());
+        let (msg, err) = a.status.clone().unwrap();
+        assert!(!err && msg.contains("Restart `tud serve --root`"), "{msg}");
+        assert_eq!(
+            CompileModels::load(&path).unwrap(),
+            Some(CompileModels {
+                model: "claude-sonnet-5-5".into(),
+                failover: None
+            })
+        );
+        // Opened again, it shows what was saved.
+        press(&mut a, KeyCode::Char('p'));
+        let Some(Modal::Form { fields, .. }) = &a.modal else {
+            panic!()
+        };
+        assert_eq!(fields[1].value, "none");
     }
 }

@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::config::{CONFIG_FILE, LlmConfig, ProviderKind, TUD_DIR, Workspace};
+use crate::config::{CONFIG_FILE, CompileModels, LlmConfig, ProviderKind, TUD_DIR, Workspace};
 use crate::mcp;
 use crate::service::{Caller, Failure, Hosted, OwnModel, Service, TOOLS, Tool, canonical, tool};
 use crate::store::Retention;
@@ -96,9 +96,19 @@ pub struct Hosting {
     /// With --root: the model (default: the provider's usual one).
     #[arg(long, env = "TUD_MODEL")]
     model: Option<String>,
-    /// With --root: the model for `prepare` (default: --model).
-    #[arg(long, env = "TUD_PREPARE_MODEL")]
+    /// With --root: the model for `prepare`, the compile model (default: the compile models
+    /// file, else claude-haiku-5-5 with Anthropic, else --model).
+    #[arg(long, visible_alias = "compile-model", env = "TUD_PREPARE_MODEL")]
     prepare_model: Option<String>,
+    /// With --root: the model a `prepare` sent with `X-Compile-Attempt: failover` runs on, or
+    /// `none` (default: the compile models file, else claude-sonnet-5-5 with Anthropic, else
+    /// none).
+    #[arg(long, env = "TUD_COMPILE_FAILOVER_MODEL")]
+    compile_failover_model: Option<String>,
+    /// With --root: the compile models file, as `tud tui` writes it (default:
+    /// ~/.tud/compile.toml, read once at start). Flags win over it.
+    #[arg(long)]
+    compile_config: Option<PathBuf>,
     /// With --root: the provider's address (default: its usual one).
     #[arg(long)]
     base_url: Option<String>,
@@ -149,8 +159,8 @@ pub struct Hosting {
 }
 
 impl Hosting {
-    /// The server's model, with its key read now. The user's logins, keychain and `~/.tud`
-    /// are never looked at.
+    /// The server's model, with its key read now. The user's logins and keychain are never
+    /// looked at; of `~/.tud`, only the compile models file (model ids, no keys) is read.
     fn hosted(&self) -> Result<Hosted> {
         let provider = self.provider.unwrap_or_default();
         let mut llm = LlmConfig::defaults(provider);
@@ -184,9 +194,11 @@ impl Hosting {
         }
         llm.key = Some(key);
         llm.api_key_env = String::new();
+        let (prepare_model, failover_model) = self.compile_models(provider, &llm.model)?;
         Ok(Hosted {
             llm,
-            prepare_model: self.prepare_model.clone(),
+            prepare_model,
+            failover_model,
             gate: Gate::new(self.model_slots, self.model_queue),
             retention: Retention {
                 keep_snapshots: self.keep_snapshots,
@@ -197,6 +209,49 @@ impl Hosting {
             },
         })
     }
+
+    /// The compile model (None: `model`) and the failover model: the flags, else the compile
+    /// models file, else a fresh install's (Anthropic only: the ids are Anthropic's).
+    fn compile_models(
+        &self,
+        provider: ProviderKind,
+        model: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let file = match &self.compile_config {
+            Some(path) if !path.is_file() => {
+                bail!("no compile models file at {}", path.display())
+            }
+            Some(path) => Some(path.clone()),
+            None => default_compile_file(),
+        };
+        let saved = match file {
+            Some(path) => CompileModels::load(&path)?,
+            None => None,
+        };
+        let base =
+            saved.or_else(|| (provider == ProviderKind::Anthropic).then(CompileModels::defaults));
+        let compile = self
+            .prepare_model
+            .clone()
+            .or_else(|| base.as_ref().map(|c| c.model.clone()));
+        let failover = match self.compile_failover_model.as_deref().map(str::trim) {
+            Some(m) if m.is_empty() || m.eq_ignore_ascii_case("none") => None,
+            Some(m) => Some(m.to_string()),
+            None => base.and_then(|c| c.failover),
+        };
+        if failover.as_deref() == Some(compile.as_deref().unwrap_or(model)) {
+            bail!("the compile failover model must differ from the compile model");
+        }
+        Ok((compile, failover))
+    }
+}
+
+/// `~/.tud/compile.toml`. Tests never read the real one.
+fn default_compile_file() -> Option<PathBuf> {
+    #[cfg(test)]
+    return None;
+    #[cfg(not(test))]
+    CompileModels::default_path()
 }
 
 /// The token clients must send: the one given, or a new one (and whether it is new).
@@ -262,12 +317,14 @@ pub fn run(
             default_limit: None,
             own_model: None,
             max_db_bytes: None,
+            failover: false,
         },
         mcp: Caller {
             files: Some(files),
             default_limit: Some(mcp::ROW_LIMIT),
             own_model: None,
             max_db_bytes: None,
+            failover: false,
         },
         max_body,
     });
@@ -593,6 +650,10 @@ pub fn run_root(
         hosting.model_slots,
         hosting.model_queue
     );
+    eprintln!(
+        "tud: compile failover model {} (X-Compile-Attempt: failover)",
+        hosted.failover_model.as_deref().unwrap_or("none")
+    );
     if made_up {
         eprintln!("tud: token for this run (--token or TUD_TOKEN sets your own): {token}");
     }
@@ -727,6 +788,74 @@ fn own_model(request: &Request) -> Result<Option<OwnModel>, Answer> {
     }))
 }
 
+/// Which compile model a request asked for with `X-Compile-Attempt`, as its answer reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Primary,
+    Failover,
+    /// Sent with the request's own model key, or to a command that isn't `prepare`.
+    Ignored,
+}
+
+impl Attempt {
+    fn key(self) -> &'static str {
+        match self {
+            Attempt::Primary => "primary",
+            Attempt::Failover => "failover",
+            Attempt::Ignored => "ignored",
+        }
+    }
+}
+
+/// `X-Compile-Attempt: primary | failover` (None: not sent). A failover with none configured
+/// is refused here, before the model is asked.
+fn compile_attempt(
+    request: &Request,
+    command: &str,
+    own_key: bool,
+    hosted: &Hosted,
+) -> Result<Option<Attempt>, Answer> {
+    let Some(given) = header(request, "X-Compile-Attempt").filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let attempt = match given.trim().to_ascii_lowercase().as_str() {
+        "primary" => Attempt::Primary,
+        "failover" => Attempt::Failover,
+        _ => {
+            return Err(Answer::json(
+                400,
+                json!({
+                    "error": "X-Compile-Attempt is primary or failover",
+                    "code": "bad_compile_attempt",
+                }),
+            ));
+        }
+    };
+    if own_key || command != "prepare" {
+        return Ok(Some(Attempt::Ignored));
+    }
+    if attempt == Attempt::Failover && hosted.failover_model.is_none() {
+        return Err(Answer::json(
+            409,
+            json!({
+                "error": "this server has no compile failover model, so there is no second \
+                          attempt to make",
+                "code": "no_failover_model",
+            }),
+        ));
+    }
+    Ok(Some(attempt))
+}
+
+/// The compile models in force, for `/health`.
+fn compile_json(hosted: &Hosted) -> Value {
+    json!({
+        "provider": hosted.llm.provider.key(),
+        "model": hosted.prepare_model.as_ref().unwrap_or(&hosted.llm.model),
+        "failover_model": hosted.failover_model,
+    })
+}
+
 impl Root {
     fn answer(&self, request: &mut Request) -> Answer {
         if let Some(origin) = header(request, "Origin")
@@ -808,6 +937,11 @@ impl Root {
             Ok(m) => m,
             Err(a) => return a,
         };
+        let attempt =
+            match compile_attempt(request, tool.name, own_model.is_some(), &self.pool.hosted) {
+                Ok(a) => a,
+                Err(a) => return a,
+            };
         let max_db_bytes = match header(request, "X-Max-Db-Bytes").map(|v| v.parse::<u64>()) {
             None => None,
             Some(Ok(n)) if n > 0 => Some(n),
@@ -828,11 +962,18 @@ impl Root {
             default_limit: None,
             own_model,
             max_db_bytes,
+            failover: attempt == Some(Attempt::Failover),
         };
-        match service.call(tool.name, &args, &caller) {
+        let mut answer: Answer = match service.call(tool.name, &args, &caller) {
             Ok(value) => Answer::json(200, value),
             Err(failure) => failure.into(),
+        };
+        if let (Some(attempt), Some(body)) = (attempt, answer.body.as_mut())
+            && body.is_object()
+        {
+            body["compile_attempt"] = attempt.key().into();
         }
+        answer
     }
 
     /// Whether the process is up and how busy it is. Needs no token and names no database.
@@ -846,6 +987,7 @@ impl Root {
                 // Not counting this one.
                 "requests_in_flight": self.busy.load(Ordering::SeqCst).saturating_sub(1),
                 "model": self.pool.hosted.gate.health(),
+                "compile": compile_json(&self.pool.hosted),
             }),
         )
     }
@@ -1018,12 +1160,14 @@ pub mod tests {
                 default_limit: None,
                 own_model: None,
                 max_db_bytes: None,
+                failover: false,
             },
             mcp: Caller {
                 files: Some(dir.to_path_buf()),
                 default_limit: Some(2),
                 own_model: None,
                 max_db_bytes: None,
+                failover: false,
             },
             max_body: 1 << 20,
         });
@@ -1174,6 +1318,7 @@ pub mod tests {
         let hosted = Hosted {
             llm,
             prepare_model: Some("cheap-model".into()),
+            failover_model: Some("big-model".into()),
             gate: Gate::new(4, 4),
             retention: Retention::default(),
         };
@@ -1873,5 +2018,229 @@ pub mod tests {
             )
         );
         assert!(block(two_b, 1).contains(standing));
+    }
+
+    #[test]
+    fn a_compilation_runs_on_the_compile_model_or_on_its_failover_when_asked() {
+        let root = tempfile::tempdir().unwrap();
+        let (model_at, seen) = stub(vec![refusal(), refusal(), refusal(), refusal()]);
+        let (at, _) = start_root(root.path(), &model_at);
+        assert_eq!(init(&at, "alpha").0, 201);
+        let brief = r#"{"route": {"method": "GET", "path": "/x"}, "params": []}"#;
+        let url = format!("{at}/db/alpha/prepare");
+        let attempt = |a: &'static str| [TOKEN[0], ("X-Compile-Attempt", a)];
+
+        // No header: the compile model, and nothing said about attempts.
+        let (status, v) = send_with("POST", &url, TOKEN, Some(brief));
+        assert_eq!(
+            (status, &v["usage"]["model"]),
+            (200, &json!("cheap-model")),
+            "{v}"
+        );
+        assert!(v.get("compile_attempt").is_none());
+        // The failover attempt runs on the failover model, on the server's key.
+        let (status, v) = send_with("POST", &url, &attempt("failover"), Some(brief));
+        assert_eq!(
+            (status, &v["usage"]["model"]),
+            (200, &json!("big-model")),
+            "{v}"
+        );
+        assert_eq!(v["compile_attempt"], "failover");
+        let (status, v) = send_with("POST", &url, &attempt("Primary"), Some(brief));
+        assert_eq!(
+            (status, &v["usage"]["model"]),
+            (200, &json!("cheap-model")),
+            "{v}"
+        );
+        assert_eq!(v["compile_attempt"], "primary");
+        {
+            let seen = seen.lock().unwrap();
+            let models: Vec<&Value> = seen.iter().map(|(_, b)| &b["model"]).collect();
+            assert_eq!(
+                models,
+                [
+                    &json!("cheap-model"),
+                    &json!("big-model"),
+                    &json!("cheap-model")
+                ]
+            );
+            assert!(seen.iter().all(|(k, _)| k.as_deref() == Some("server-key")));
+        }
+
+        // The history prices each one by the model that ran.
+        let (_, h) = send_with(
+            "GET",
+            &format!("{at}/db/alpha/history?limit=3"),
+            TOKEN,
+            None,
+        );
+        let models: Vec<&Value> = h["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| &op["usage"]["model"])
+            .collect();
+        assert_eq!(
+            models,
+            [
+                &json!("cheap-model"),
+                &json!("big-model"),
+                &json!("cheap-model")
+            ]
+        );
+
+        // Anything else is refused before the model is asked.
+        let (status, v) = send_with("POST", &url, &attempt("third"), Some(brief));
+        assert_eq!(
+            (status, &v["code"]),
+            (400, &json!("bad_compile_attempt")),
+            "{v}"
+        );
+        // Another command isn't a compilation: the header is ignored and said to be.
+        let (status, v) = send_with(
+            "GET",
+            &format!("{at}/db/alpha/status"),
+            &attempt("failover"),
+            None,
+        );
+        assert_eq!(
+            (status, &v["compile_attempt"]),
+            (200, &json!("ignored")),
+            "{v}"
+        );
+
+        // A tenant's own key and model: the header changes nothing and is said to be ignored.
+        let own = [
+            TOKEN[0],
+            ("X-Model-Key", "sk-tenant"),
+            ("X-Model", "tenant-model"),
+            ("X-Compile-Attempt", "failover"),
+        ];
+        let (status, v) = send_with("POST", &url, &own, Some(brief));
+        assert_eq!(
+            (status, &v["usage"]["model"]),
+            (200, &json!("tenant-model")),
+            "{v}"
+        );
+        assert_eq!(v["compile_attempt"], "ignored");
+        assert_eq!(seen.lock().unwrap()[3].0.as_deref(), Some("sk-tenant"));
+        assert_eq!(seen.lock().unwrap().len(), 4);
+
+        // What is in force can be read without a token.
+        let (status, v) = send("GET", &format!("{at}/health"), None, None);
+        assert_eq!(status, 200);
+        assert_eq!(
+            v["compile"],
+            json!({"provider": "anthropic", "model": "cheap-model", "failover_model": "big-model"})
+        );
+    }
+
+    #[test]
+    fn a_failover_attempt_without_a_failover_model_is_refused_without_asking_the_model() {
+        let root = tempfile::tempdir().unwrap();
+        let (model_at, seen) = stub(vec![refusal()]);
+        let mut llm = LlmConfig::defaults(ProviderKind::Anthropic);
+        llm.base_url = model_at;
+        llm.key = Some("server-key".into());
+        llm.api_key_env = String::new();
+        llm.effort = None;
+        llm.fallbacks = false;
+        let (at, _) = start_hosted(
+            root.path(),
+            Hosted {
+                llm,
+                prepare_model: None,
+                failover_model: None,
+                gate: Gate::new(4, 4),
+                retention: Retention::default(),
+            },
+        );
+        assert_eq!(init(&at, "alpha").0, 201);
+        let brief = r#"{"route": {"method": "GET", "path": "/x"}, "params": []}"#;
+        let url = format!("{at}/db/alpha/prepare");
+        let headers = [TOKEN[0], ("X-Compile-Attempt", "failover")];
+        let (status, v) = send_with("POST", &url, &headers, Some(brief));
+        assert_eq!(
+            (status, &v["code"]),
+            (409, &json!("no_failover_model")),
+            "{v}"
+        );
+        assert!(v.get("usage").is_none());
+        assert!(seen.lock().unwrap().is_empty(), "the model was never asked");
+        let (_, health) = send("GET", &format!("{at}/health"), None, None);
+        assert!(health["compile"]["failover_model"].is_null());
+        // The primary attempt still runs, on the server's model.
+        let (status, v) = send_with("POST", &url, TOKEN, Some(brief));
+        assert_eq!(
+            (status, &v["usage"]["model"]),
+            (200, &json!("claude-opus-5-5")),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn the_compile_models_come_from_the_flags_else_the_file_else_a_fresh_install() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            hosting: Hosting,
+        }
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key.txt");
+        std::fs::write(&key, "k").unwrap();
+        let key = key.to_str().unwrap().to_string();
+        let file = dir.path().join("compile.toml");
+        let file_arg = file.to_str().unwrap().to_string();
+        let models = |extra: &[&str]| {
+            let mut argv = vec!["tud", "--api-key-file", &key];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv)
+                .unwrap()
+                .hosting
+                .hosted()
+                .map(|h| (h.prepare_model, h.failover_model))
+        };
+        let pair = |a: &str, b: Option<&str>| (Some(a.to_string()), b.map(String::from));
+
+        // A fresh install (Anthropic, no file): Haiku, failing over to Sonnet.
+        assert_eq!(
+            models(&[]).unwrap(),
+            pair("claude-haiku-5-5", Some("claude-sonnet-5-5"))
+        );
+        // The ids are Anthropic's, so another provider gets none: --model, no failover.
+        let other = models(&["--provider", "openai"]).unwrap();
+        assert_eq!(other, (None, None));
+
+        // The file, as `tud tui` writes it.
+        CompileModels::from_input("m-small", "m-large")
+            .unwrap()
+            .save(&file)
+            .unwrap();
+        assert_eq!(
+            models(&["--compile-config", &file_arg]).unwrap(),
+            pair("m-small", Some("m-large"))
+        );
+        // Flags win over it; `none` switches the failover off; the old name still works.
+        assert_eq!(
+            models(&[
+                "--compile-config",
+                &file_arg,
+                "--compile-model",
+                "m-x",
+                "--compile-failover-model",
+                "none"
+            ])
+            .unwrap(),
+            pair("m-x", None)
+        );
+        assert_eq!(
+            models(&["--prepare-model", "m-y", "--compile-failover-model", "m-z"]).unwrap(),
+            pair("m-y", Some("m-z"))
+        );
+        // The failover can't be the compile model, and a file named must be there.
+        assert!(models(&["--compile-model", "m", "--compile-failover-model", "m"]).is_err());
+        let missing = dir.path().join("nope.toml");
+        assert!(models(&["--compile-config", missing.to_str().unwrap()]).is_err());
     }
 }

@@ -236,6 +236,86 @@ pub fn home_tud_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().join(TUD_DIR))
 }
 
+/// Where the compile models are kept, beside the logins: `~/.tud/compile.toml`.
+pub const COMPILE_FILE: &str = "compile.toml";
+
+/// The models compilations (`prepare`, under `tud serve --root`) run on: the one every
+/// compilation starts with, and the one a second attempt may ask for. They are model ids of
+/// the server's provider; the file holds no keys. Other commands use the login or `--model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompileModels {
+    pub model: String,
+    /// None: no failover; a request for one is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<String>,
+}
+
+impl CompileModels {
+    /// A fresh install's (Anthropic): Haiku, failing over to Sonnet.
+    pub fn defaults() -> CompileModels {
+        CompileModels {
+            model: "claude-haiku-5-5".into(),
+            failover: Some("claude-sonnet-5-5".into()),
+        }
+    }
+
+    /// From what a person typed: trimmed, and an empty or `none` failover is no failover.
+    pub fn from_input(model: &str, failover: &str) -> Result<CompileModels> {
+        let failover = failover.trim();
+        let c = CompileModels {
+            model: model.trim().to_string(),
+            failover: (!failover.is_empty() && !failover.eq_ignore_ascii_case("none"))
+                .then(|| failover.to_string()),
+        };
+        c.check()?;
+        Ok(c)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.model.trim().is_empty() {
+            bail!("the compile model can't be empty");
+        }
+        match &self.failover {
+            Some(f) if f.trim().is_empty() => {
+                bail!("the failover model can't be empty (none: no failover)")
+            }
+            Some(f) if f.trim() == self.model.trim() => {
+                bail!("the failover model must differ from the compile model (none: no failover)")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `~/.tud/compile.toml` (`TUD_HOME` moves it).
+    pub fn default_path() -> Option<PathBuf> {
+        home_tud_dir().map(|d| d.join(COMPILE_FILE))
+    }
+
+    /// The models in `path`; None if there is no such file.
+    pub fn load(path: &Path) -> Result<Option<CompileModels>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let c: CompileModels =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        c.check()
+            .with_context(|| format!("in {}", path.display()))?;
+        Ok(Some(c))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.check()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(self)?)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+}
+
 const STOPWORDS: &[&str] = &[
     "this", "that", "is", "a", "an", "the", "of", "for", "with", "and", "or", "to", "in", "on",
     "my", "our", "database", "db", "data", "etc", "it", "be", "will", "about", "from", "some",
@@ -356,5 +436,41 @@ mod tests {
         assert_eq!(ws.config.llm.as_ref().unwrap().model, "claude-opus-5-5");
         assert_eq!(ws.config.login.as_deref(), Some("work"));
         assert!(Workspace::create(dir.path(), ws.config.clone()).is_err());
+    }
+
+    #[test]
+    fn compile_models_round_trip_and_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("home").join(COMPILE_FILE);
+        assert_eq!(CompileModels::load(&path).unwrap(), None);
+        CompileModels::defaults().save(&path).unwrap();
+        assert_eq!(
+            CompileModels::load(&path).unwrap(),
+            Some(CompileModels::defaults())
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("model = \"claude-haiku-5-5\""), "{text}");
+        assert!(text.contains("failover = \"claude-sonnet-5-5\""), "{text}");
+
+        let none = CompileModels::from_input(" m1 ", "none").unwrap();
+        assert_eq!(
+            (none.model.as_str(), none.failover.as_deref()),
+            ("m1", None)
+        );
+        none.save(&path).unwrap();
+        assert_eq!(CompileModels::load(&path).unwrap(), Some(none));
+        assert!(CompileModels::from_input("", "x").is_err());
+        assert!(CompileModels::from_input("m1", "m1").is_err());
+        // Beside the logins.
+        if let Some(p) = CompileModels::default_path() {
+            assert!(
+                p.ends_with(Path::new(TUD_DIR).join(COMPILE_FILE)) || p.ends_with(COMPILE_FILE)
+            );
+        }
+
+        std::fs::write(&path, "model = \"a\"\nfailover = \"a\"\n").unwrap();
+        assert!(CompileModels::load(&path).is_err());
+        std::fs::write(&path, "model = \"a\"\nprovider = \"x\"\n").unwrap();
+        assert!(CompileModels::load(&path).is_err());
     }
 }

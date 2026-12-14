@@ -29,6 +29,10 @@ Logins
   Enter  use for this database     d  make it the default
   c  stop this database picking its own   x  remove
 
+Overview
+  p  the compile models: what `tud serve --root` compiles (prepare) on,
+     and the failover a second attempt runs on (restart the server after)
+
 History
   u  undo the selected operation   U  undo a schema change and what followed
 
@@ -92,7 +96,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
         LOGINS => "a add  e edit  m model  Enter use here  d default  c clear  x remove",
         HISTORY => "u undo  U undo with what followed",
         CACHE => "x forget  X forget all  p forget stale  o on/off",
-        _ => "Tab switch tabs",
+        _ => "p compile models  Tab switch tabs",
     };
     let hints = Line::from(vec![
         Span::styled(keys, Style::new().fg(ACCENT)),
@@ -158,6 +162,20 @@ fn overview(f: &mut Frame, app: &App, area: Rect) {
             ]));
         }
         Err(e) => lines.push(Line::from(vec![label("Model"), e.clone().red()])),
+    }
+    lines.push(Line::default());
+    match app.compile_models() {
+        Ok(c) => {
+            lines.push(Line::from(vec![label("Compile"), c.model.bold()]));
+            lines.push(Line::from(vec![
+                label("Failover"),
+                match c.failover {
+                    Some(f) => f.into(),
+                    None => "none".dark_gray(),
+                },
+            ]));
+        }
+        Err(e) => lines.push(Line::from(vec![label("Compile"), format!("{e:#}").red()])),
     }
     if let Some(db) = &app.db {
         lines.push(Line::default());
@@ -721,6 +739,9 @@ mod tests {
         assert!(screen.contains("Test-db"), "{screen}");
         assert!(screen.contains("no model configured"), "{screen}");
         assert!(screen.contains("1 insert(s) waiting"), "{screen}");
+        assert!(screen.contains("claude-haiku-5-5"), "{screen}");
+        assert!(screen.contains("claude-sonnet-5-5"), "{screen}");
+        assert!(screen.contains("p compile models"), "{screen}");
 
         a.modal = modals().into_iter().nth(3);
         let screen = render(&mut a, 100, 30);

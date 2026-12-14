@@ -26,6 +26,9 @@ pub struct Hosted {
     pub llm: LlmConfig,
     /// A model for `prepare`, if not `llm`'s.
     pub prepare_model: Option<String>,
+    /// The model a `prepare` runs on when the host asks for the failover attempt; None: there
+    /// is none, and such a request is refused.
+    pub failover_model: Option<String>,
     /// The cap on model work in flight, shared by every database.
     pub gate: Arc<Gate>,
     /// How much history every database keeps; a database's own config can't change it.
@@ -65,6 +68,9 @@ pub struct Caller {
     pub own_model: Option<OwnModel>,
     /// The most bytes the database file may grow to in this request (hosted databases only).
     pub max_db_bytes: Option<u64>,
+    /// A `prepare` on the server's failover model rather than its compile model (hosted
+    /// databases only; never with `own_model`).
+    pub failover: bool,
 }
 
 /// A model key that came with one request (`X-Model-Key`). It is used for that request and
@@ -572,6 +578,14 @@ impl Service {
         if let (Some(model), "prepare") = (&h.prepare_model, command) {
             llm.model = model.clone();
         }
+        if let (true, Some(model), "prepare", None) = (
+            caller.failover,
+            &h.failover_model,
+            command,
+            &caller.own_model,
+        ) {
+            llm.model = model.clone();
+        }
         if let Some(own) = &caller.own_model {
             if let Some(provider) = own.provider.filter(|p| *p != llm.provider) {
                 llm = LlmConfig::defaults(provider);
@@ -929,6 +943,7 @@ fn hosted_status(out: &mut Value, h: &Hosted) {
         "provider": h.llm.provider.key(),
         "model": h.llm.model,
         "prepare_model": h.prepare_model.as_ref().unwrap_or(&h.llm.model),
+        "prepare_failover_model": h.failover_model,
     });
 }
 
@@ -1356,6 +1371,7 @@ pub mod tests {
         let hosted = Arc::new(Hosted {
             llm,
             prepare_model: None,
+            failover_model: None,
             gate: gate.clone(),
             retention: Retention::default(),
         });
