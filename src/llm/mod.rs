@@ -5,7 +5,8 @@ mod anthropic;
 pub mod mock;
 mod openai;
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -174,7 +175,40 @@ fn http_agent() -> ureq::Agent {
         .into()
 }
 
-/// POSTs JSON, retrying rate limits, overloads and server errors with backoff.
+thread_local! {
+    /// When the command this thread runs must have ended: no request to the model outlives it.
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Sets the deadline the requests to the model on this thread are held to (None: only the
+/// client's own timeout).
+pub fn set_deadline(at: Option<Instant>) {
+    DEADLINE.with(|d| d.set(at));
+}
+
+/// What is left of this thread's deadline. Err: none.
+fn time_left() -> Result<Option<Duration>> {
+    match DEADLINE.with(Cell::get) {
+        None => Ok(None),
+        Some(at) => match at.saturating_duration_since(Instant::now()) {
+            Duration::ZERO => bail!("the command's deadline passed before the model answered"),
+            left => Ok(Some(left)),
+        },
+    }
+}
+
+/// Sleeps `wait`, or fails if the deadline comes first.
+fn pause(wait: Duration) -> Result<()> {
+    if time_left()?.is_some_and(|left| left <= wait) {
+        bail!("the command's deadline passes before the model can be asked again");
+    }
+    std::thread::sleep(wait);
+    Ok(())
+}
+
+/// POSTs JSON, retrying rate limits, overloads and server errors with backoff. Held to this
+/// thread's deadline (`set_deadline`): the request times out when it passes, and no retry is
+/// made past it.
 fn post_json(
     agent: &ureq::Agent,
     url: &str,
@@ -184,6 +218,9 @@ fn post_json(
     let mut delay = Duration::from_secs(2);
     for attempt in 0.. {
         let mut req = agent.post(url).header("content-type", "application/json");
+        if let Some(left) = time_left()? {
+            req = req.config().timeout_global(Some(left)).build();
+        }
         for (k, v) in headers {
             req = req.header(*k, v);
         }
@@ -191,7 +228,7 @@ fn post_json(
             Ok(r) => r,
             Err(e) if attempt < 3 => {
                 eprintln!("tud: request failed ({e}), retrying");
-                std::thread::sleep(delay);
+                pause(delay)?;
                 delay *= 2;
                 continue;
             }
@@ -220,7 +257,7 @@ fn post_json(
                 "tud: the model provider answered HTTP {status}; waiting {}s",
                 wait.as_secs()
             );
-            std::thread::sleep(wait);
+            pause(wait)?;
             delay *= 2;
             continue;
         }

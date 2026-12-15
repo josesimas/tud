@@ -206,6 +206,8 @@ impl<'a> Agent<'a> {
                 m.before_turn()?;
             }
             let started = Instant::now();
+            // The request to the model times out at the command's deadline.
+            crate::llm::set_deadline(self.meter.and_then(|m| m.deadline()));
             let resp = self.provider.complete(&system, &messages, &defs);
             if let Some(m) = self.meter {
                 m.after_turn(resp.as_ref().ok().map(|r| r.usage), started.elapsed());
@@ -216,6 +218,11 @@ impl<'a> Agent<'a> {
                 spent += r.usage;
             }
             op.set_usage(self.usage_json(spent, turns, took));
+            if resp.is_err()
+                && let Some(m) = self.meter
+            {
+                m.past_deadline()?;
+            }
             let resp = resp?;
             let mut u = self.usage.get();
             u += resp.usage;

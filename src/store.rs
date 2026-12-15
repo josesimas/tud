@@ -206,7 +206,17 @@ pub struct Store {
     full: Cell<bool>,
     /// Nothing is written to the file (`Store::unrecorded`).
     unrecorded: Cell<bool>,
+    /// When the statement running now must stop; read by the progress handler, which
+    /// interrupts it then (`Store::bound_statements`).
+    stop_at: Arc<Mutex<Option<std::time::Instant>>>,
+    /// How long one guarded statement may run. None: until the command's deadline.
+    statement_limit: Cell<Option<std::time::Duration>>,
+    /// When the command must have ended. Guarded statements stop then at the latest.
+    deadline: Cell<Option<std::time::Instant>>,
 }
+
+/// How many steps of SQLite's machine run between two looks at the clock.
+const STEPS_PER_LOOK: i32 = 1000;
 
 type Reads = Arc<Mutex<Option<BTreeSet<String>>>>;
 
@@ -331,6 +341,19 @@ impl Store {
             conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // A statement with no end would otherwise hold its thread, and whatever it holds, for
+        // ever: every guarded statement (the model's) is stopped at its time.
+        let stop_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+        let until = stop_at.clone();
+        conn.progress_handler(
+            STEPS_PER_LOOK,
+            Some(move || {
+                until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|at| std::time::Instant::now() >= at)
+            }),
+        )?;
         let guard = Arc::new(AtomicBool::new(false));
         let ddl_seen = Arc::new(AtomicBool::new(false));
         let reads: Reads = Arc::default();
@@ -360,6 +383,9 @@ impl Store {
             size_limit: Cell::new(None),
             full: Cell::new(false),
             unrecorded: Cell::new(false),
+            stop_at,
+            statement_limit: Cell::new(None),
+            deadline: Cell::new(None),
         };
         store.migrate()?;
         if store.users_view_sql()?.is_some() {
@@ -462,6 +488,26 @@ impl Store {
         Ok(())
     }
 
+    /// Bounds every guarded statement (the model's SQL, and the final query): it is interrupted
+    /// `per_statement` after it starts or at `deadline`, whichever comes first.
+    pub fn bound_statements(
+        &self,
+        per_statement: Option<std::time::Duration>,
+        deadline: Option<std::time::Instant>,
+    ) {
+        self.statement_limit.set(per_statement);
+        self.deadline.set(deadline);
+    }
+
+    /// The most bytes one string, blob or row may have on this connection (SQLite's
+    /// `SQLITE_LIMIT_LENGTH`): what one value a statement makes (`zeroblob`, `randomblob`,
+    /// `printf`, `replace`) can take of memory.
+    pub fn limit_value_bytes(&self, bytes: i32) -> Result<()> {
+        self.conn
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, bytes)?;
+        Ok(())
+    }
+
     /// From now on this connection writes nothing to the file: operations are neither
     /// journaled nor kept in the history (`_tud_ops`), and SQLite refuses any write
     /// (`query_only`). For a question asked of an app's database on a server for many
@@ -552,9 +598,34 @@ impl Store {
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.watch.view_seen.store(false, Ordering::SeqCst);
         *self.watch.refused.lock().unwrap() = None;
+        let now = std::time::Instant::now();
+        let stop = match (
+            self.statement_limit.get().map(|d| now + d),
+            self.deadline.get(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        *self.stop_at.lock().unwrap_or_else(|e| e.into_inner()) = stop;
         self.guard.store(true, Ordering::SeqCst);
         let out = f();
         self.guard.store(false, Ordering::SeqCst);
+        *self.stop_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let out = match out {
+            Err(e) if stop.is_some_and(|at| std::time::Instant::now() >= at) && interrupted(&e) => {
+                let why = match self.deadline.get().is_some_and(|d| Some(d) == stop) {
+                    true => "the command's deadline passed".to_string(),
+                    false => format!(
+                        "a statement may run for {} ms",
+                        self.statement_limit.get().unwrap_or_default().as_millis()
+                    ),
+                };
+                Err(e.context(format!(
+                    "the statement ran too long and was stopped ({why})"
+                )))
+            }
+            out => out,
+        };
         let refused = self.watch.refused.lock().unwrap().take();
         match (out, refused) {
             (Err(e), Some(name)) => Err(e.context(format!(
@@ -1219,8 +1290,11 @@ impl Store {
         } else {
             None
         };
-        self.conn
-            .execute_batch(if mutating { "BEGIN IMMEDIATE" } else { "BEGIN" })?;
+        let open = mutating || !unrecorded;
+        if open {
+            self.conn
+                .execute_batch(if mutating { "BEGIN IMMEDIATE" } else { "BEGIN" })?;
+        }
         let session = if mutating {
             let mut s = Session::new(&self.conn)?;
             s.table_filter(Some(|name: &str| !is_internal(name)));
@@ -1249,6 +1323,7 @@ impl Store {
             additive_only: Cell::new(false),
             dropped: RefCell::default(),
             usage: RefCell::new(None),
+            open,
         })
     }
 
@@ -1615,6 +1690,10 @@ pub struct Op<'s> {
     dropped: RefCell<BTreeSet<String>>,
     /// What the model cost while it ran, as `history` shows it.
     usage: RefCell<Option<serde_json::Value>>,
+    /// Whether the operation began a transaction. An unrecorded read doesn't: each of its
+    /// statements is a short read of its own, so no snapshot of the file is held across the
+    /// model's turns and a checkpoint of its write-ahead log is never kept waiting.
+    open: bool,
 }
 
 #[derive(Debug)]
@@ -2082,7 +2161,9 @@ impl<'s> Op<'s> {
         let conn = &self.store.conn;
         if self.store.unrecorded.get() {
             // A read: nothing to journal, keep or prune.
-            conn.execute_batch("COMMIT")?;
+            if self.open {
+                conn.execute_batch("COMMIT")?;
+            }
             return Ok(());
         }
         if let Some(session) = self.session.borrow_mut().as_mut() {
@@ -2186,7 +2267,9 @@ impl<'s> Op<'s> {
 
     fn finish_rollback(&self, reason: &str) -> Result<()> {
         let conn = &self.store.conn;
-        conn.execute_batch("ROLLBACK")?;
+        if self.open {
+            conn.execute_batch("ROLLBACK")?;
+        }
         if self.store.unrecorded.get() {
             return Ok(());
         }
@@ -2245,6 +2328,15 @@ pub fn is_refusal(e: &anyhow::Error) -> bool {
                 Some(rusqlite::Error::SqliteFailure(f, _))
                     if f.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
             )
+    })
+}
+
+/// Whether `e` is a statement stopped by the progress handler.
+fn interrupted(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code())
+            == Some(rusqlite::ErrorCode::OperationInterrupted)
     })
 }
 

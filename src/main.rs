@@ -409,6 +409,10 @@ struct Setup {
     /// Write nothing to the database file: no history, no cache (`Store::unrecorded`). A
     /// server for many databases asks the app's database questions this way.
     unrecorded: bool,
+    /// How long one of the model's SQL statements may run (a server for many databases).
+    statement_limit: Option<std::time::Duration>,
+    /// The most bytes one value may have on the command's connection (`SQLITE_LIMIT_LENGTH`).
+    value_bytes: Option<i32>,
     meter: usage::Meter,
 }
 
@@ -436,6 +440,11 @@ fn capture(
     }
     if setup.unrecorded {
         store.unrecorded()?;
+    }
+    // Each of the model's statements stops at its own limit or the command's deadline.
+    store.bound_statements(setup.statement_limit, setup.meter.deadline());
+    if let Some(bytes) = setup.value_bytes {
+        store.limit_value_bytes(bytes)?;
     }
     let app = App {
         ws,

@@ -2,6 +2,7 @@
 //! work in flight across every database a server holds.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,8 @@ pub enum Stop {
     Budget(&'static str),
     /// Too much model work was already waiting.
     Busy,
+    /// Its app (folder) already holds as many slots and waiting places as one app may.
+    AppBusy,
 }
 
 /// Adds up what one command spent on the model and holds it to its budget. The agent reports
@@ -60,7 +63,10 @@ pub struct Meter {
     budget: Budget,
     started: Instant,
     gate: Option<Arc<Gate>>,
-    /// Taken on the first request and kept until the command ends.
+    /// Whose slot it is: the app's folder, so one app can't take every slot.
+    app: String,
+    /// Taken on the first request and kept until the command ends, or until its deadline,
+    /// after which the gate no longer counts it (`Gate`).
     slot: RefCell<Option<Slot>>,
     stopped: Cell<Option<Stop>>,
 }
@@ -82,9 +88,16 @@ impl Meter {
             budget,
             started: Instant::now(),
             gate,
+            app: String::new(),
             slot: RefCell::new(None),
             stopped: Cell::new(None),
         }
+    }
+
+    /// The app (folder) whose slot this is.
+    pub fn for_app(mut self, app: &str) -> Meter {
+        self.app = app.to_string();
+        self
     }
 
     /// Which model the usage is for.
@@ -122,11 +135,18 @@ impl Meter {
         if let Some(gate) = &self.gate
             && self.slot.borrow().is_none()
         {
-            match gate.enter(until) {
+            match gate.enter(&self.app, until) {
                 Ok(slot) => *self.slot.borrow_mut() = Some(slot),
                 Err(Stop::Busy) => {
                     self.stopped.set(Some(Stop::Busy));
                     bail!("the server has too much model work waiting; try again shortly");
+                }
+                Err(Stop::AppBusy) => {
+                    self.stopped.set(Some(Stop::AppBusy));
+                    bail!(
+                        "this app already has as much model work running and waiting as one app \
+                         may; try again shortly"
+                    );
                 }
                 Err(Stop::Budget(limit)) => {
                     return self.stop(limit, "while waiting for the model".into());
@@ -150,10 +170,24 @@ impl Meter {
         }
     }
 
-    fn deadline(&self) -> Option<Instant> {
+    /// When the command must have ended, if its budget says: everything it runs (the model's
+    /// requests, each SQL statement) is stopped then.
+    pub fn deadline(&self) -> Option<Instant> {
         self.budget
             .deadline_ms
             .map(|ms| self.started + Duration::from_millis(ms))
+    }
+
+    /// A request to the model that failed once the command's deadline had passed: the budget's
+    /// `deadline_ms` stopped it (answered 422 with `budget_exceeded`, as a stop before a turn is),
+    /// not the model.
+    pub fn past_deadline(&self) -> Result<()> {
+        match self.deadline() {
+            Some(at) if Instant::now() >= at => {
+                self.stop("deadline_ms", format!("{} ms", self.budget.deadline_ms.unwrap_or(0)))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn stop(&self, limit: &'static str, what: String) -> Result<()> {
@@ -185,38 +219,94 @@ impl Meter {
 }
 
 /// The cap on model work in flight across all databases: so many commands talk to the model
-/// at once, so many more wait, and the rest are turned away.
+/// at once, so many more wait, and the rest are turned away. One app (folder) may hold at most
+/// `app_slots` of the slots and `app_queue` of the waiting places at once, so one tenant can
+/// never take them all. A slot held past its command's deadline stops counting then, whatever
+/// the command is still doing.
 pub struct Gate {
     slots: usize,
     queue: usize,
+    app_slots: usize,
+    app_queue: usize,
     state: Mutex<GateState>,
     freed: Condvar,
 }
 
 #[derive(Default)]
 struct GateState {
-    busy: usize,
-    waiting: usize,
+    /// The slots taken: by id, whose and until when.
+    held: HashMap<u64, (String, Option<Instant>)>,
+    next: u64,
+    /// Waiting, by app.
+    waiting: HashMap<String, usize>,
     last_ok: Option<Instant>,
     last_error: Option<Instant>,
 }
 
+impl GateState {
+    /// Forgets slots whose deadline has passed.
+    fn expire(&mut self, now: Instant) {
+        self.held
+            .retain(|_, (_, until)| until.is_none_or(|u| now < u));
+    }
+
+    fn busy(&self) -> usize {
+        self.held.len()
+    }
+
+    fn busy_for(&self, app: &str) -> usize {
+        self.held.values().filter(|(a, _)| a == app).count()
+    }
+
+    fn waiting(&self) -> usize {
+        self.waiting.values().sum()
+    }
+
+    fn waiting_for(&self, app: &str) -> usize {
+        self.waiting.get(app).copied().unwrap_or(0)
+    }
+
+    fn unwait(&mut self, app: &str) {
+        if let Some(n) = self.waiting.get_mut(app) {
+            *n -= 1;
+            if *n == 0 {
+                self.waiting.remove(app);
+            }
+        }
+    }
+
+    /// The soonest a held slot runs out.
+    fn next_expiry(&self) -> Option<Instant> {
+        self.held.values().filter_map(|(_, u)| *u).min()
+    }
+}
+
 /// One command's place among those talking to the model; given back when dropped.
-pub struct Slot(Arc<Gate>);
+pub struct Slot(Arc<Gate>, u64);
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut s = self.0.lock();
-        s.busy -= 1;
-        self.0.freed.notify_one();
+        s.held.remove(&self.1);
+        self.0.freed.notify_all();
     }
 }
 
 impl Gate {
+    /// No cap per app beyond the server's own.
+    #[cfg(test)]
     pub fn new(slots: usize, queue: usize) -> Arc<Gate> {
+        Gate::per_app(slots, queue, slots, queue)
+    }
+
+    /// With a cap per app: at most `app_slots` slots and `app_queue` waiting places each.
+    pub fn per_app(slots: usize, queue: usize, app_slots: usize, app_queue: usize) -> Arc<Gate> {
+        let slots = slots.max(1);
         Arc::new(Gate {
-            slots: slots.max(1),
+            slots,
             queue,
+            app_slots: app_slots.clamp(1, slots),
+            app_queue: app_queue.min(queue),
             state: Mutex::default(),
             freed: Condvar::new(),
         })
@@ -226,36 +316,60 @@ impl Gate {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Waits for a slot until `until`. Busy if the queue is already full.
-    fn enter(self: &Arc<Self>, until: Option<Instant>) -> std::result::Result<Slot, Stop> {
+    fn take(self: &Arc<Self>, s: &mut GateState, app: &str, until: Option<Instant>) -> Slot {
+        s.next += 1;
+        let id = s.next;
+        s.held.insert(id, (app.to_string(), until));
+        Slot(self.clone(), id)
+    }
+
+    /// Waits for a slot for `app` until `until`. Busy if the queue is already full; AppBusy if
+    /// the app already holds or waits for as many as one app may. The slot is held until it is
+    /// dropped or `until` passes.
+    fn enter(
+        self: &Arc<Self>,
+        app: &str,
+        until: Option<Instant>,
+    ) -> std::result::Result<Slot, Stop> {
         let mut s = self.lock();
-        if s.busy < self.slots {
-            s.busy += 1;
-            return Ok(Slot(self.clone()));
+        s.expire(Instant::now());
+        let free = |s: &GateState| s.busy() < self.slots && s.busy_for(app) < self.app_slots;
+        if free(&s) {
+            return Ok(self.take(&mut s, app, until));
         }
-        if s.waiting >= self.queue {
+        if s.waiting() >= self.queue {
             return Err(Stop::Busy);
         }
-        s.waiting += 1;
+        if s.waiting_for(app) >= self.app_queue {
+            return Err(Stop::AppBusy);
+        }
+        *s.waiting.entry(app.to_string()).or_default() += 1;
         loop {
-            let left = until.map(|u| u.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            let left = until.map(|u| u.saturating_duration_since(now));
             if left == Some(Duration::ZERO) {
-                s.waiting -= 1;
+                s.unwait(app);
                 return Err(Stop::Budget("deadline_ms"));
             }
-            s = match left {
-                Some(left) => {
+            // Woken when a slot is given back, or when one runs out.
+            let expiry = s.next_expiry().map(|e| e.saturating_duration_since(now));
+            let wait = match (left, expiry) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            s = match wait {
+                Some(w) => {
                     self.freed
-                        .wait_timeout(s, left)
+                        .wait_timeout(s, w.max(Duration::from_millis(1)))
                         .unwrap_or_else(|e| e.into_inner())
                         .0
                 }
                 None => self.freed.wait(s).unwrap_or_else(|e| e.into_inner()),
             };
-            if s.busy < self.slots {
-                s.waiting -= 1;
-                s.busy += 1;
-                return Ok(Slot(self.clone()));
+            s.expire(Instant::now());
+            if free(&s) {
+                s.unwait(app);
+                return Ok(self.take(&mut s, app, until));
             }
         }
     }
@@ -273,15 +387,28 @@ impl Gate {
         self.slots + self.queue
     }
 
+    /// How many commands of one app may hold or wait for a slot at once.
+    pub fn app_capacity(&self) -> usize {
+        self.app_slots + self.app_queue
+    }
+
+    /// The cap per app: slots and waiting places.
+    pub fn per_app_caps(&self) -> (usize, usize) {
+        (self.app_slots, self.app_queue)
+    }
+
     /// For `GET /health`.
     pub fn health(&self) -> Value {
-        let s = self.lock();
+        let mut s = self.lock();
+        s.expire(Instant::now());
         let ago = |t: Option<Instant>| t.map(|t| t.elapsed().as_secs());
         json!({
             "slots": self.slots,
             "queue": self.queue,
-            "in_flight": s.busy,
-            "waiting": s.waiting,
+            "slots_per_app": self.app_slots,
+            "queue_per_app": self.app_queue,
+            "in_flight": s.busy(),
+            "waiting": s.waiting(),
             "last_ok_secs_ago": ago(s.last_ok),
             "last_error_secs_ago": ago(s.last_error),
         })
@@ -393,5 +520,62 @@ mod tests {
         drop(first);
         assert!(waiting.join().unwrap());
         assert_eq!(gate.health()["in_flight"], 0);
+    }
+
+    #[test]
+    fn one_app_holds_at_most_its_share_and_a_slot_runs_out_at_its_deadline() {
+        let gate = Gate::per_app(4, 4, 1, 1);
+        let a = Meter::new(Budget::default(), Some(gate.clone())).for_app("alpha");
+        a.before_turn().unwrap();
+        // alpha's second waits (its one waiting place); its third is turned away with AppBusy.
+        let g = gate.clone();
+        let waiting = std::thread::spawn(move || {
+            let m = Meter::new(
+                Budget {
+                    deadline_ms: Some(300),
+                    ..Budget::default()
+                },
+                Some(g),
+            )
+            .for_app("alpha");
+            m.before_turn().map_err(|_| m.stopped())
+        });
+        while gate.health()["waiting"] != 1 {
+            std::thread::yield_now();
+        }
+        let third = Meter::new(Budget::default(), Some(gate.clone())).for_app("alpha");
+        assert!(third.before_turn().is_err());
+        assert_eq!(third.stopped(), Some(Stop::AppBusy));
+        // Another app still gets a slot at once.
+        let b = Meter::new(Budget::default(), Some(gate.clone())).for_app("beta");
+        b.before_turn().unwrap();
+        assert_eq!(gate.health()["in_flight"], 2);
+        // alpha's waiting one gives up at its deadline, its slot still taken.
+        assert_eq!(
+            waiting.join().unwrap().unwrap_err(),
+            Some(Stop::Budget("deadline_ms"))
+        );
+
+        // A slot whose command is past its deadline no longer counts, whatever it is doing.
+        let one = Gate::new(1, 1);
+        let stuck = Meter::new(
+            Budget {
+                deadline_ms: Some(50),
+                ..Budget::default()
+            },
+            Some(one.clone()),
+        );
+        stuck.before_turn().unwrap();
+        let started = Instant::now();
+        let next = Meter::new(Budget::default(), Some(one.clone()));
+        next.before_turn().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(one.health()["in_flight"], 1);
+        drop(stuck);
+        assert_eq!(one.health()["in_flight"], 1);
     }
 }

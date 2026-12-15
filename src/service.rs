@@ -33,7 +33,40 @@ pub struct Hosted {
     pub gate: Arc<Gate>,
     /// How much history every database keeps; a database's own config can't change it.
     pub retention: Retention,
+    /// How long the work of one command may take.
+    pub limits: Limits,
 }
+
+/// How long the work a server for many databases does for one command may take: every SQL
+/// statement a model's tool runs is interrupted at its limit or at the command's deadline,
+/// whichever is first, and no command's deadline is later than `max_deadline`.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// One statement of a compilation's tools, on its scratch copy.
+    pub compile_statement: std::time::Duration,
+    /// One statement of a question (`select`), on the app's file.
+    pub select_statement: std::time::Duration,
+    /// The latest any command's deadline may be, whatever its budget says, or when it sends
+    /// none.
+    pub max_deadline: std::time::Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            compile_statement: std::time::Duration::from_secs(2),
+            select_statement: std::time::Duration::from_secs(5),
+            max_deadline: std::time::Duration::from_secs(300),
+        }
+    }
+}
+
+/// The most bytes one value may have on a compilation's scratch copy (its seed is at most
+/// 16 MiB and its values are made up): `zeroblob`, `randomblob` or `printf` can't make more.
+pub const COMPILE_VALUE_BYTES: i32 = 1 << 20;
+
+/// The same on the app's file for a question: room for any value an app's row holds.
+pub const SELECT_VALUE_BYTES: i32 = 16 << 20;
 
 /// The database in one folder, and the options every command runs with.
 pub struct Service {
@@ -55,6 +88,10 @@ pub struct Service {
     /// A compilation's scratch copy: a seed database someone else made, opened as untrusted,
     /// thrown away afterwards, so it keeps no snapshots.
     scratch: bool,
+    /// Whose database it is (its folder): the key of the cap on model slots per app.
+    tenant: String,
+    /// Commands waiting for their turn on this database (a server for many databases).
+    waiting: std::sync::atomic::AtomicUsize,
     /// A scripted model for the next command that needs one.
     #[cfg(test)]
     model: Mutex<Option<Box<dyn crate::llm::Provider + Send>>>,
@@ -461,6 +498,8 @@ impl Service {
             logins_file: None,
             hosted: None,
             scratch: false,
+            tenant: String::new(),
+            waiting: Default::default(),
             #[cfg(test)]
             model: Mutex::new(None),
         })
@@ -469,6 +508,11 @@ impl Service {
     /// The database in `dir`, for a server that holds many. Nothing about it comes from the
     /// process: not the working directory, not the options it was started with.
     pub fn hosted(dir: PathBuf, hosted: Arc<Hosted>) -> Service {
+        let tenant = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         Service {
             dir,
             here: false,
@@ -481,6 +525,8 @@ impl Service {
             logins_file: None,
             hosted: Some(hosted),
             scratch: false,
+            tenant,
+            waiting: Default::default(),
             #[cfg(test)]
             model: Mutex::new(None),
         }
@@ -489,9 +535,11 @@ impl Service {
     /// The scratch database of one compilation, in `dir`, for a server that holds many: as
     /// `hosted`, but its file is the seed the backend sent, so it is opened as untrusted and
     /// no snapshot is taken of it (the whole folder is thrown away afterwards).
-    pub fn scratch(dir: PathBuf, hosted: Arc<Hosted>) -> Service {
+    /// `folder` is the app's, whose slots the compilation counts against.
+    pub fn scratch(dir: PathBuf, hosted: Arc<Hosted>, folder: &str) -> Service {
         Service {
             scratch: true,
+            tenant: folder.to_string(),
             ..Service::hosted(dir, hosted)
         }
     }
@@ -612,6 +660,12 @@ impl Service {
                 llm.model = model.clone();
             }
         }
+        // No command runs past the server's ceiling, whatever its budget says or if it says
+        // nothing.
+        let mut budget = budget;
+        let ceiling = h.limits.max_deadline.as_millis() as u64;
+        budget.deadline_ms = Some(budget.deadline_ms.unwrap_or(ceiling).min(ceiling));
+        let compiling = command == "prepare";
         let mut retention = h.retention;
         if self.scratch {
             // Any database is over a limit of one byte, so none is copied.
@@ -628,7 +682,15 @@ impl Service {
             untrusted: self.scratch,
             // A question of an app's database leaves its file as it was: no history, no cache.
             unrecorded: read_only,
-            meter: Meter::new(budget, Some(h.gate.clone())),
+            statement_limit: Some(match compiling {
+                true => h.limits.compile_statement,
+                false => h.limits.select_statement,
+            }),
+            value_bytes: Some(match compiling {
+                true => COMPILE_VALUE_BYTES,
+                false => SELECT_VALUE_BYTES,
+            }),
+            meter: Meter::new(budget, Some(h.gate.clone())).for_app(&self.tenant),
         }
     }
 
@@ -737,7 +799,7 @@ impl Service {
         work: impl FnOnce(&App) -> Result<()>,
     ) -> Result<Value, Failure> {
         // A command that panicked has rolled back; the next one can go ahead.
-        let _one_at_a_time = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = self.turn(&setup)?;
         let ws = self.workspace().map_err(|e| Failure::failed(&e))?;
         let (reply, result) = crate::capture(ws, cli, max_rows, setup, |app| {
             #[cfg(test)]
@@ -765,6 +827,11 @@ impl Service {
                         f
                     }
                     (Some(Stop::Busy), _) => Failure::new(503, format!("{e:#}")),
+                    (Some(Stop::AppBusy), _) => {
+                        let mut f = Failure::new(429, format!("{e:#}"));
+                        f.body["code"] = "app_busy".into();
+                        f
+                    }
                     (None, Some(limit)) => {
                         let mut f = Failure::new(
                             507,
@@ -790,6 +857,54 @@ impl Service {
                 Err(failure)
             }
         }
+    }
+
+    /// Waits for this database's turn. On a server for many databases the wait is bounded: no
+    /// more of one app's commands wait than its share of the model gate (else 429), and none
+    /// past its deadline (else 422, `budget_exceeded: deadline_ms`).
+    fn turn(&self, setup: &Setup) -> Result<std::sync::MutexGuard<'_, ()>, Failure> {
+        use std::sync::TryLockError;
+        use std::sync::atomic::Ordering;
+        let Some(h) = &self.hosted else {
+            return Ok(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        };
+        let take = || match self.lock.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(g) = take() {
+            return Ok(g);
+        }
+        // One runs; the rest of the app's share may wait.
+        if self.waiting.fetch_add(1, Ordering::SeqCst) + 1 >= h.gate.app_capacity() {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            let mut f = Failure::new(
+                429,
+                "this app already has as many commands running and waiting as one app may; try                  again shortly",
+            );
+            f.body["code"] = "app_busy".into();
+            return Err(f);
+        }
+        let until = setup.meter.deadline();
+        let got = loop {
+            if let Some(g) = take() {
+                break Some(g);
+            }
+            if until.is_some_and(|u| std::time::Instant::now() >= u) {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        got.ok_or_else(|| {
+            let mut f = Failure::new(
+                422,
+                "stopped by the budget: deadline_ms reached (while waiting for the database);                  nothing ran",
+            );
+            f.body["budget_exceeded"] = "deadline_ms".into();
+            f
+        })
     }
 
     /// Adds to each operation of a `history` answer what the model cost (`usage`, or null) and
@@ -1135,6 +1250,8 @@ pub mod tests {
             logins_file: Some(dir.join("home/logins.toml")),
             hosted: None,
             scratch: false,
+            tenant: String::new(),
+            waiting: Default::default(),
             model: Mutex::new(None),
         }
     }
@@ -1412,6 +1529,7 @@ pub mod tests {
             failover_model: None,
             gate: gate.clone(),
             retention: Retention::default(),
+            limits: Limits::default(),
         });
         let s = Service::hosted(canonical(&app).unwrap(), hosted);
         let refusal = || {

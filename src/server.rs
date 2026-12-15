@@ -26,7 +26,7 @@ use crate::config::{
 };
 use crate::mcp;
 use crate::service::{
-    Caller, Failure, HOSTED_DB, Hosted, OwnModel, Service, TOOLS, Tool, canonical, tool,
+    Caller, Failure, HOSTED_DB, Hosted, Limits, OwnModel, Service, TOOLS, Tool, canonical, tool,
 };
 use crate::store::{Retention, Store};
 use crate::usage::Gate;
@@ -86,7 +86,7 @@ impl From<Failure> for Answer {
     fn from(f: Failure) -> Answer {
         let answer = Answer::json(f.status, f.body);
         match f.status {
-            503 => answer.with("Retry-After", RETRY_AFTER),
+            429 | 503 => answer.with("Retry-After", RETRY_AFTER),
             _ => answer,
         }
     }
@@ -142,6 +142,25 @@ pub struct Hosting {
     /// With --root: how many more may wait for their turn; past that, 503 and Retry-After.
     #[arg(long, default_value_t = 32)]
     model_queue: usize,
+    /// With --root: how many of the slots one app (folder) may hold at once; past that and
+    /// --model-queue-per-app, 429 and Retry-After.
+    #[arg(long, default_value_t = 2)]
+    model_slots_per_app: usize,
+    /// With --root: how many of one app's commands may wait for a slot at once.
+    #[arg(long, default_value_t = 2)]
+    model_queue_per_app: usize,
+    /// With --root: milliseconds one SQL statement of a compilation's tools may run on its
+    /// scratch copy before it is interrupted.
+    #[arg(long, default_value_t = 2000)]
+    compile_statement_ms: u64,
+    /// With --root: milliseconds one SQL statement of a question (`select`) may run on the
+    /// app's file before it is interrupted.
+    #[arg(long, default_value_t = 5000)]
+    select_statement_ms: u64,
+    /// With --root: the latest any command's deadline may be, in milliseconds from when it
+    /// arrived, whatever its budget says or if it sends none.
+    #[arg(long, default_value_t = 300_000)]
+    max_deadline_ms: u64,
     /// With --root: seconds without a request after which a database is let go.
     #[arg(long, default_value_t = 600)]
     idle_secs: u64,
@@ -205,7 +224,17 @@ impl Hosting {
             llm,
             prepare_model,
             failover_model,
-            gate: Gate::new(self.model_slots, self.model_queue),
+            gate: Gate::per_app(
+                self.model_slots,
+                self.model_queue,
+                self.model_slots_per_app,
+                self.model_queue_per_app,
+            ),
+            limits: Limits {
+                compile_statement: Duration::from_millis(self.compile_statement_ms.max(1)),
+                select_statement: Duration::from_millis(self.select_statement_ms.max(1)),
+                max_deadline: Duration::from_millis(self.max_deadline_ms.max(1)),
+            },
             retention: Retention {
                 keep_snapshots: self.keep_snapshots,
                 snapshot_days: self.snapshot_days,
@@ -625,6 +654,8 @@ struct Root {
     scratch_dir: PathBuf,
     /// Scratch folders in use now, never more than the model gate's slots and queue.
     scratches: AtomicUsize,
+    /// The same by app, never more than one app's share of the gate.
+    scratches_by: Mutex<HashMap<String, usize>>,
     /// A scripted model for the next compilation.
     #[cfg(test)]
     next_model: Mutex<Option<Box<dyn crate::llm::Provider + Send>>>,
@@ -673,12 +704,19 @@ struct Compile {
     database_base64: String,
 }
 
-/// A compilation's place among the scratch folders; given back when dropped.
-struct ScratchSlot<'a>(&'a AtomicUsize);
+/// A compilation's place among the scratch folders, and its app's; given back when dropped.
+struct ScratchSlot<'a>(&'a AtomicUsize, &'a Mutex<HashMap<String, usize>>, String);
 
 impl Drop for ScratchSlot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut by = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = by.get_mut(&self.2) {
+            *n -= 1;
+            if *n == 0 {
+                by.remove(&self.2);
+            }
+        }
     }
 }
 
@@ -767,6 +805,7 @@ pub fn run_root(
         close_wait: CLOSE_WAIT,
         scratch_dir,
         scratches: AtomicUsize::new(0),
+        scratches_by: Mutex::default(),
         #[cfg(test)]
         next_model: Mutex::new(None),
     });
@@ -962,6 +1001,19 @@ fn max_db_bytes(request: &Request) -> Result<Option<u64>, Answer> {
 /// A refusal with a `code` a program can act on.
 fn refused(status: u16, code: &str, message: impl Into<String>) -> Answer {
     Answer::json(status, json!({ "error": message.into(), "code": code }))
+}
+
+/// What bounds the work of one command, for `/health` (the control plane's `doctor` reads it).
+fn limits_json(hosted: &Hosted) -> Value {
+    let (slots, queue) = hosted.gate.per_app_caps();
+    let ms = |d: Duration| d.as_millis() as u64;
+    json!({
+        "model_slots_per_app": slots,
+        "model_queue_per_app": queue,
+        "max_deadline_ms": ms(hosted.limits.max_deadline),
+        "compile_statement_ms": ms(hosted.limits.compile_statement),
+        "select_statement_ms": ms(hosted.limits.select_statement),
+    })
 }
 
 /// The compile models in force, for `/health`.
@@ -1210,16 +1262,31 @@ impl Root {
         if !dir.join(TUD_DIR).join(CONFIG_FILE).is_file() {
             return Answer::error(404, format!("no database named {folder}"));
         }
-        // As many scratch folders as compilations can be talking to the model or waiting to.
-        if self.scratches.fetch_add(1, Ordering::SeqCst) >= hosted.gate.capacity() {
-            self.scratches.fetch_sub(1, Ordering::SeqCst);
-            return Answer::error(
-                503,
-                "the server has too much model work waiting; try again shortly",
-            )
-            .with("Retry-After", RETRY_AFTER);
+        // As many scratch folders as compilations can be talking to the model or waiting to,
+        // and of those, no more for one app than its share.
+        {
+            let mut by = self.scratches_by.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = by.get(folder).copied().unwrap_or(0);
+            if mine >= hosted.gate.app_capacity() {
+                return refused(
+                    429,
+                    "app_busy",
+                    "this app already has as much model work running and waiting as one app \
+                     may; try again shortly",
+                )
+                .with("Retry-After", RETRY_AFTER);
+            }
+            if self.scratches.fetch_add(1, Ordering::SeqCst) >= hosted.gate.capacity() {
+                self.scratches.fetch_sub(1, Ordering::SeqCst);
+                return Answer::error(
+                    503,
+                    "the server has too much model work waiting; try again shortly",
+                )
+                .with("Retry-After", RETRY_AFTER);
+            }
+            *by.entry(folder.to_string()).or_default() += 1;
         }
-        let _slot = ScratchSlot(&self.scratches);
+        let _slot = ScratchSlot(&self.scratches, &self.scratches_by, folder.to_string());
         let scratch = match tempfile::Builder::new()
             .prefix(SCRATCH_PREFIX)
             .tempdir_in(&self.scratch_dir)
@@ -1291,6 +1358,7 @@ impl Root {
             Ok(()) => Ok(Service::scratch(
                 dir.to_path_buf(),
                 self.pool.hosted.clone(),
+                folder,
             )),
             // Without its context, which names the scratch folder.
             Err(e) => Err(refused(
@@ -1314,6 +1382,7 @@ impl Root {
                 "requests_in_flight": self.busy.load(Ordering::SeqCst).saturating_sub(1),
                 "model": self.pool.hosted.gate.health(),
                 "compile": compile_json(&self.pool.hosted),
+                "limits": limits_json(&self.pool.hosted),
             }),
         )
     }
@@ -1675,6 +1744,7 @@ pub mod tests {
             failover_model: Some("big-model".into()),
             gate: Gate::new(4, 4),
             retention: Retention::default(),
+            limits: Limits::default(),
         };
         start_hosted(root, hosted)
     }
@@ -1696,6 +1766,7 @@ pub mod tests {
             // A folder of the test's own, so what is left in it can be looked at.
             scratch_dir: canonical(&tempfile::tempdir().unwrap().keep()).unwrap(),
             scratches: AtomicUsize::new(0),
+            scratches_by: Mutex::default(),
             next_model: Mutex::new(None),
         });
         let server = Server::http("127.0.0.1:0").unwrap();
@@ -2578,6 +2649,7 @@ pub mod tests {
                 failover_model: None,
                 gate: Gate::new(4, 4),
                 retention: Retention::default(),
+                limits: Limits::default(),
             },
         );
         assert_eq!(init(&at, "alpha").0, 201);
@@ -3237,4 +3309,6 @@ pub mod tests {
         assert_eq!(sweep_scratch(dir.path(), SCRATCH_MAX_AGE), 1);
         assert!(!old.exists() && fresh.exists() && other.exists());
     }
+
+    include!("review12_tud.rs");
 }

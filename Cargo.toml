@@ -16,7 +16,7 @@ jsonschema = { version = "0.64.1", default-features = false }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 pdf-extract = "0.12.1"
 ratatui = "0.29"
-rusqlite = { version = "0.43.0", features = ["bundled", "session", "hooks", "serde_json"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "session", "hooks", "serde_json", "limits"] }
 rust_xlsxwriter = "0.105"
 rustyline = { version = "17", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
