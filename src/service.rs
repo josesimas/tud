@@ -673,7 +673,7 @@ impl Service {
             "insert" => self.insert(parse(args)?, setup()),
             "load" if self.hosted.is_some() => Err(Failure::new(
                 403,
-                "`load` reads files on the server and is off here; send the file to `insert`",
+                "`load` reads files on the server and is off here",
             )),
             "load" => self.load(parse(args)?, caller, setup()),
             "organize" => {
@@ -698,9 +698,6 @@ impl Service {
             }
             "undo" => {
                 let a: Undo = parse(args)?;
-                if self.hosted.is_some() {
-                    self.refuse_schema_undo(a.id)?;
-                }
                 let mut out = self.run(&self.cli(false, false), None, setup(), |app| {
                     app.say(crate::capitalize(&app.store.undo(a.id, a.cascade)?));
                     Ok(())
@@ -710,28 +707,6 @@ impl Service {
             }
             _ => Err(Failure::new(404, format!("no command named {name}"))),
         }
-    }
-
-    /// On a server for many databases the backend changes the schema itself, from the DDL a
-    /// compilation returns, so TUD undoes no schema change there: not an operation that had
-    /// one, and so never by restoring a snapshot (which only such an undo does, `cascade` or
-    /// not). Undoing an operation that only changed rows is still offered.
-    fn refuse_schema_undo(&self, id: i64) -> Result<(), Failure> {
-        let ws = self.workspace().map_err(|e| Failure::failed(&e))?;
-        let store =
-            Store::open(&ws.db_path(), ws.snapshot_dir()).map_err(|e| Failure::failed(&e))?;
-        if store.op_had_ddl(id).map_err(|e| Failure::failed(&e))? == Some(true) {
-            let mut f = Failure::new(
-                409,
-                format!(
-                    "operation #{id} changed the schema, and schema changes aren't undone here: \
-                     the backend applies them and reverts them itself. Nothing was changed"
-                ),
-            );
-            f.body["code"] = "schema_undo_refused".into();
-            return Err(f);
-        }
-        Ok(())
     }
 
     /// The options of one command, as if they had come from the command line.
@@ -886,8 +861,11 @@ impl Service {
             }
             (_, mode) => mode,
         };
+        // On a server for many databases a question is always read only: it never organizes
+        // waiting inserts, which would have the model write to the app's tables.
+        let read_only = a.read_only || (self.hosted.is_some() && mode == Mode::Select);
         let max_rows = a.limit.or(caller.default_limit);
-        let setup = self.setup(mode.verb(), caller, budget, a.read_only);
+        let setup = self.setup(mode.verb(), caller, budget, read_only);
         self.run(&self.cli(a.explain, a.no_cache), max_rows, setup, |app| {
             app.command(mode, &a.request)
         })

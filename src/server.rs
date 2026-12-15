@@ -636,6 +636,23 @@ pub const COMPILE_VERSION: u64 = 1;
 /// The largest seed a compilation takes when the request doesn't say (`X-Max-Db-Bytes`).
 const DEFAULT_SEED_BYTES: u64 = 8 << 20;
 
+/// The most a compilation's seed, and its scratch copy, may ever be: an `X-Max-Db-Bytes` above
+/// it is taken as this.
+const MAX_SEED_BYTES: u64 = 16 << 20;
+
+/// What `compile` keeps its seed and scratch copy to: the request's `X-Max-Db-Bytes` (8 MiB if
+/// not sent), never more than 16 MiB.
+fn seed_cap(asked: Option<u64>) -> u64 {
+    asked.unwrap_or(DEFAULT_SEED_BYTES).min(MAX_SEED_BYTES)
+}
+
+/// The commands a server for many databases answers 410 `command_gone`: each runs a model
+/// against the app's live database or changes it (`undo` too, though it asks no model). The
+/// backend compiles with `compile` (on a seed it sends) and asks with `select`, read only;
+/// `prepare` is gone as well, with its own code, `prepare_gone`, and `load` is off (403).
+/// `status`, `history` and `select` remain.
+const GONE_IN_ROOT: &[&str] = &["query", "insert", "delete", "correct", "organize", "undo"];
+
 /// What a compilation's scratch folder is called, followed by random characters.
 const SCRATCH_PREFIX: &str = "tud-compile-";
 
@@ -1035,6 +1052,24 @@ impl Root {
                 }),
             );
         }
+        // Nor does any model run against the live database here, and nothing writes to it: the
+        // backend applies a compilation's DDL itself and runs the plans' SQL. The commands that
+        // could (`GONE_IN_ROOT`) answer 410 `command_gone`, like `prepare`, before anything is
+        // opened or any model asked, whatever the method or body.
+        if GONE_IN_ROOT.contains(&command) {
+            return Answer::json(
+                410,
+                json!({
+                    "error": "command_gone",
+                    "code": "command_gone",
+                    "message": format!(
+                        "`{command}` isn't offered by this server: no model runs against an app's \
+                         database here and nothing changes it. Ask with `select` (read only), or \
+                         compile with POST /db/{{folder}}/compile"
+                    ),
+                }),
+            );
+        }
         if command == "compile" {
             return match post {
                 true => self.compile(request, folder),
@@ -1048,10 +1083,7 @@ impl Root {
             );
         };
         if tool.name == "load" {
-            return Answer::error(
-                403,
-                "`load` reads files on the server and is off here; send the file to `insert`",
-            );
+            return Answer::error(403, "`load` reads files on the server and is off here");
         }
         let own_model = match own_model(request) {
             Ok(m) => m,
@@ -1111,7 +1143,7 @@ impl Root {
         };
         // The most the seed may be, and the most its scratch copy may grow to.
         let cap = match max_db_bytes(request) {
-            Ok(n) => n.unwrap_or(DEFAULT_SEED_BYTES),
+            Ok(n) => seed_cap(n),
             Err(a) => return a,
         };
         let text = match body(request, self.max_body) {
@@ -1289,7 +1321,7 @@ impl Root {
     fn index(&self) -> Answer {
         let mut commands: Vec<Value> = TOOLS
             .iter()
-            .filter(|t| t.name != "load" && t.name != "prepare")
+            .filter(|t| !matches!(t.name, "load" | "prepare") && !GONE_IN_ROOT.contains(&t.name))
             .map(|t| describe(t, "/db/{folder}"))
             .collect();
         let mut brief = crate::prepare::schema();
@@ -1302,8 +1334,10 @@ impl Root {
                             than the app's own, which is never opened. The answer is the plan or \
                             the refusal, with `ddl` (the schema changes the plan needs, for the \
                             backend to apply) and `compile_version`. Headers as for any model \
-                            command; X-Max-Db-Bytes caps the seed (8 MiB if not sent) and what \
-                            it may grow to.",
+                            command; X-Max-Db-Bytes caps the seed (8 MiB if not sent, never \
+                            more than 16 MiB) and what it may grow to. `prepare`, `query`, \
+                            `insert`, `delete`, `correct`, `organize` and `undo` aren't offered \
+                            here (410).",
             "arguments": {
                 "type": "object",
                 "properties": {
@@ -1655,8 +1689,8 @@ pub mod tests {
                 open: Mutex::default(),
             },
             token: "sesame".into(),
-            // Room for a seed over the default limit.
-            max_body: 16 << 20,
+            // Room for a seed over the default limit, and over the 16 MiB ceiling.
+            max_body: 32 << 20,
             busy: AtomicUsize::new(0),
             close_wait: Duration::from_millis(300),
             // A folder of the test's own, so what is left in it can be looked at.
@@ -2112,9 +2146,16 @@ pub mod tests {
     }
 
     #[test]
-    fn a_database_size_limit_sent_with_a_request_is_kept_to() {
+    fn a_compilation_size_limit_is_never_above_16_mib_whatever_the_request_says() {
+        assert_eq!(seed_cap(None), 8 << 20);
+        assert_eq!(seed_cap(Some(1000)), 1000);
+        assert_eq!(seed_cap(Some(16 << 20)), 16 << 20);
+        assert_eq!(seed_cap(Some((16 << 20) + 1)), 16 << 20);
+        assert_eq!(seed_cap(Some(u64::MAX)), 16 << 20);
+
         let root = tempfile::tempdir().unwrap();
-        let (at, _) = start_root(root.path(), "http://127.0.0.1:9");
+        let (model_at, seen) = stub(vec![]);
+        let (at, state) = start_root(root.path(), &model_at);
         let (status, v) = init(&at, "small");
         assert_eq!(status, 201);
         let folder = root
@@ -2125,24 +2166,31 @@ pub mod tests {
             .to_string();
         assert!(!v.to_string().contains(&folder), "{v}");
 
-        let size = std::fs::metadata(root.path().join("small/db.sqlite"))
-            .unwrap()
-            .len();
-        let limit = (size + 8192).to_string();
-        let headers = [TOKEN[0], ("X-Max-Db-Bytes", &limit[..])];
-        let url = format!("{at}/db/small/insert");
-        let big = json!({"text": "x".repeat(200_000)}).to_string();
-        let (status, v) = send_with("POST", &url, &headers, Some(&big));
-        assert_eq!(status, 507, "{v}");
-        assert_eq!(v["size_limit_bytes"].as_str().map(String::from), None);
-        assert_eq!(v["size_limit_bytes"], json!(size + 8192));
-        assert!(v["error"].as_str().unwrap().contains("size limit"));
-        // Small enough, it goes in; without the header there is no limit.
-        let small = json!({"text": "hello"}).to_string();
-        assert_eq!(send_with("POST", &url, &headers, Some(&small)).0, 200);
-        assert_eq!(send_with("POST", &url, TOKEN, Some(&big)).0, 200);
+        // A seed one byte over 16 MiB, with a header that would allow far more: it is held to
+        // 16 MiB and refused before anything is written or asked.
+        let mut big = seed_db("a test app", "");
+        big.resize((16 << 20) + 1, 0);
+        for asked in [(32u64 << 20).to_string(), u64::MAX.to_string()] {
+            let headers = [TOKEN[0], ("X-Max-Db-Bytes", &asked[..])];
+            let (status, v) = compile_with(&at, "small", &headers, &brief_x(), &big);
+            assert_eq!(
+                (status, &v["code"]),
+                (413, &json!("database_too_large")),
+                "{asked}: {v}"
+            );
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&(16u64 << 20).to_string()),
+                "{v}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "the model was asked");
+        assert_eq!(scratch_left(&state), Vec::<PathBuf>::new());
         let bad = [TOKEN[0], ("X-Max-Db-Bytes", "lots")];
-        assert_eq!(send_with("POST", &url, &bad, Some(&small)).0, 400);
+        let seed = seed_db("a test app", "");
+        assert_eq!(compile_with(&at, "small", &bad, &brief_x(), &seed).0, 400);
     }
 
     #[test]
@@ -2169,10 +2217,14 @@ pub mod tests {
         let c = rusqlite::Connection::open(&db).unwrap();
         c.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .unwrap();
+        // An insert left waiting from before `insert` was gone here.
+        let store = Store::open(&db, root.path().join("app-one/.tud/snapshots")).unwrap();
+        store
+            .insert_blob("Dee joined", "text", "text/plain", b"Dee joined")
+            .unwrap();
+        drop(store);
         drop(c);
         let url = |cmd: &str| format!("{at}/db/app-one/{cmd}");
-        let text = r#"{"text": "Dee joined"}"#;
-        assert_eq!(send_with("POST", &url("insert"), TOKEN, Some(text)).0, 200);
         assert_eq!(send_with("GET", &url("status"), TOKEN, None).0, 200);
         let open = |name: &str| state.pool.lock().contains_key(name);
         assert!(open("app-one"));
@@ -2193,12 +2245,9 @@ pub mod tests {
                     json!({"sql": "SELECT 6 * 7 AS n"}),
                 )]]),
             }));
-        // (A question that leaves the waiting insert where it is; a compilation wouldn't do:
-        // it holds nothing of the app's.)
-        let (select_url, ask) = (
-            url("select"),
-            json!({"request": "the answer", "read_only": true}).to_string(),
-        );
+        // (A question, which here is always read only and so leaves the waiting insert where it
+        // is, even without `read_only`; a compilation wouldn't do: it holds nothing of the app's.)
+        let (select_url, ask) = (url("select"), json!({"request": "the answer"}).to_string());
         let running = std::thread::spawn(move || send_with("POST", &select_url, TOKEN, Some(&ask)));
         asked.recv().unwrap();
         let (status, v) = send_with("POST", &url("close"), TOKEN, None);
@@ -2999,69 +3048,97 @@ pub mod tests {
     }
 
     #[test]
-    fn in_root_mode_undo_reverts_rows_but_never_a_schema_change() {
+    fn in_root_mode_no_command_runs_a_model_on_or_changes_the_live_database() {
         let root = tempfile::tempdir().unwrap();
-        let (at, _) = start_root(root.path(), "http://127.0.0.1:9");
+        let (model_at, seen) = stub(vec![refusal(), refusal(), refusal()]);
+        let (at, state) = start_root(root.path(), &model_at);
         assert_eq!(init(&at, "app-one").0, 201);
-        let db = root.path().join("app-one/db.sqlite");
-        let store = Store::open(&db, root.path().join("app-one/.tud/snapshots")).unwrap();
-        let ddl = store.begin_op("free", "make notes", true).unwrap();
-        ddl.execute(NOTES.trim_end_matches(';')).unwrap();
-        let ddl_id = ddl.id;
-        ddl.commit("made notes").unwrap();
-        // Not additive: only a snapshot can undo it.
-        let rebuilt = store.begin_op("free", "rebuild notes", true).unwrap();
-        rebuilt
-            .execute("ALTER TABLE notes RENAME COLUMN body TO text")
+        let app = root.path().join("app-one");
+        let store = Store::open(&app.join("db.sqlite"), app.join(".tud/snapshots")).unwrap();
+        let op = store.begin_op("free", "make notes", true).unwrap();
+        op.execute(NOTES.trim_end_matches(';')).unwrap();
+        op.execute("INSERT INTO notes(body) VALUES ('a'), ('b')")
             .unwrap();
-        let rebuilt_id = rebuilt.id;
-        rebuilt.commit("renamed").unwrap();
-        let rows = store.begin_op("free", "add notes", true).unwrap();
-        rows.execute("INSERT INTO notes(text) VALUES ('a'), ('b')")
-            .unwrap();
-        let rows_id = rows.id;
-        rows.commit("added").unwrap();
+        let op_id = op.id;
+        op.commit("made notes").unwrap();
         drop(store);
-        let url = format!("{at}/db/app-one/undo");
-        let before = files_and_times(&root.path().join("app-one"));
+        let before = files_and_times(&app);
+        // So that a write would show in the times.
+        std::thread::sleep(Duration::from_millis(20));
 
-        for id in [ddl_id, rebuilt_id] {
-            for cascade in [false, true] {
-                let ask = json!({"id": id, "cascade": cascade}).to_string();
-                let (status, v) = send_with("POST", &url, TOKEN, Some(&ask));
-                assert_eq!(
-                    (status, &v["code"]),
-                    (409, &json!("schema_undo_refused")),
-                    "#{id} {cascade}: {v}"
-                );
-                assert!(v["error"].as_str().unwrap().contains("schema"), "{v}");
-            }
-        }
-        assert_eq!(files_and_times(&root.path().join("app-one")), before);
-        // Saying what it would do changes nothing, and is still offered.
-        let ask = json!({"id": rebuilt_id, "dry_run": true}).to_string();
-        let (status, v) = send_with("POST", &url, TOKEN, Some(&ask));
-        assert_eq!((status, &v["method"]), (200, &json!("snapshot")), "{v}");
-
-        // Rows are reverted as before, cascade or not.
-        let ask = json!({"id": rows_id, "cascade": true}).to_string();
-        let (status, v) = send_with("POST", &url, TOKEN, Some(&ask));
-        assert_eq!((status, &v["undone"]), (200, &json!(rows_id)), "{v}");
-        let count = |sql: &str| {
-            let ask = json!({"request": sql}).to_string();
-            let (_, v) = send_with(
+        let undo = json!({"id": op_id, "cascade": true}).to_string();
+        let dry_run = json!({"id": op_id, "dry_run": true}).to_string();
+        let calls: Vec<(&str, &str, Option<&str>)> = vec![
+            ("query", "POST", Some(r#"{"request": "DELETE FROM notes"}"#)),
+            (
+                "query",
                 "POST",
-                &format!("{at}/db/app-one/select"),
-                TOKEN,
-                Some(&ask),
+                Some(r#"{"request": "count notes", "read_only": true}"#),
+            ),
+            ("insert", "POST", Some(r#"{"text": "Dee joined"}"#)),
+            ("delete", "POST", Some(r#"{"request": "every note"}"#)),
+            (
+                "correct",
+                "POST",
+                Some(r#"{"request": "I meant all of them"}"#),
+            ),
+            ("organize", "POST", Some("{}")),
+            ("undo", "POST", Some(&undo)),
+            ("undo", "POST", Some(&dry_run)),
+            // Whatever the method or the body.
+            ("insert", "GET", None),
+            ("undo", "POST", Some("{oops")),
+        ];
+        let own_key = [TOKEN[0], ("X-Model-Key", "sk-tenant")];
+        for (command, method, body) in calls {
+            for headers in [TOKEN, &own_key[..]] {
+                for folder in ["app-one", "nobody"] {
+                    let url = format!("{at}/db/{folder}/{command}");
+                    let (status, v) = send_with(method, &url, headers, body);
+                    assert_eq!(status, 410, "{folder} {command}: {v}");
+                    assert_eq!(v["error"], "command_gone", "{v}");
+                    assert_eq!(v["code"], "command_gone", "{v}");
+                    assert!(v["message"].as_str().unwrap().contains(command), "{v}");
+                }
+            }
+            // Still the token first.
+            let url = format!("{at}/db/app-one/{command}");
+            assert_eq!(send_with(method, &url, &[], body).0, 401);
+        }
+        assert!(seen.lock().unwrap().is_empty(), "the model was asked");
+        assert_eq!(files_and_times(&app), before);
+        assert!(!state.pool.lock().contains_key("app-one"));
+        assert!(!root.path().join("nobody").exists());
+        assert_eq!(scratch_left(&state), Vec::<PathBuf>::new());
+        let log = LOG.lock().unwrap().join("\n");
+        assert!(log.contains("tud: app-one undo -> 410"), "{log}");
+
+        // What isn't listed isn't offered; what reads is.
+        let (_, index) = send_with("GET", &at, TOKEN, None);
+        let paths: Vec<&str> = index["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["path"].as_str().unwrap())
+            .collect();
+        for gone in GONE_IN_ROOT.iter().chain(&["prepare", "load"]) {
+            assert!(
+                !paths.contains(&&*format!("/db/{{folder}}/{gone}")),
+                "{gone}"
             );
-            v["rows"][0]["n"].clone()
-        };
-        assert_eq!(count("SELECT count(*) AS n FROM notes"), 0);
-        assert_eq!(
-            send_with("POST", &url, TOKEN, Some(r#"{"id": 999}"#)).0,
-            404
-        );
+        }
+        for kept in ["status", "select", "history", "compile", "close", "init"] {
+            assert!(
+                paths.contains(&&*format!("/db/{{folder}}/{kept}")),
+                "{kept}"
+            );
+        }
+        let ask = r#"{"request": "SELECT count(*) AS n FROM notes"}"#;
+        let (status, v) = send_with("POST", &format!("{at}/db/app-one/select"), TOKEN, Some(ask));
+        assert_eq!((status, &v["rows"][0]["n"]), (200, &json!(2)), "{v}");
+        let (status, v) = send_with("GET", &format!("{at}/db/app-one/history"), TOKEN, None);
+        assert_eq!(status, 200, "{v}");
+        assert!(seen.lock().unwrap().is_empty(), "the model was asked");
     }
 
     #[test]

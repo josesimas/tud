@@ -1154,11 +1154,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Whether operation `id` changed the schema (None: there is no such operation).
-    pub fn op_had_ddl(&self, id: i64) -> Result<Option<bool>> {
-        Ok(journal_row(&self.conn, id)?.map(|j| j.had_ddl))
-    }
-
     /// Undoes operation `target` as an operation of its own, returning what happened.
     pub fn undo(&self, target: i64, cascade: bool) -> Result<String> {
         let op = self.begin_op("undo", &format!("#{target}"), true)?;
