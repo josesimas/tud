@@ -52,6 +52,9 @@ pub struct Service {
     logins_file: Option<PathBuf>,
     /// Set when one server holds many databases; see `Hosted`.
     hosted: Option<Arc<Hosted>>,
+    /// A compilation's scratch copy: a seed database someone else made, opened as untrusted,
+    /// thrown away afterwards, so it keeps no snapshots.
+    scratch: bool,
     /// A scripted model for the next command that needs one.
     #[cfg(test)]
     model: Mutex<Option<Box<dyn crate::llm::Provider + Send>>>,
@@ -457,6 +460,7 @@ impl Service {
             lock: Mutex::new(()),
             logins_file: None,
             hosted: None,
+            scratch: false,
             #[cfg(test)]
             model: Mutex::new(None),
         })
@@ -476,8 +480,19 @@ impl Service {
             lock: Mutex::new(()),
             logins_file: None,
             hosted: Some(hosted),
+            scratch: false,
             #[cfg(test)]
             model: Mutex::new(None),
+        }
+    }
+
+    /// The scratch database of one compilation, in `dir`, for a server that holds many: as
+    /// `hosted`, but its file is the seed the backend sent, so it is opened as untrusted and
+    /// no snapshot is taken of it (the whole folder is thrown away afterwards).
+    pub fn scratch(dir: PathBuf, hosted: Arc<Hosted>) -> Service {
+        Service {
+            scratch: true,
+            ..Service::hosted(dir, hosted)
         }
     }
 
@@ -597,14 +612,20 @@ impl Service {
                 llm.model = model.clone();
             }
         }
+        let mut retention = h.retention;
+        if self.scratch {
+            // Any database is over a limit of one byte, so none is copied.
+            retention.max_snapshot_bytes = 1;
+        }
         Setup {
             llm: Some(llm),
             builtin_prompt: true,
             read_only,
             quiet: true,
-            retention: Some(h.retention),
+            retention: Some(retention),
             max_db_bytes: caller.max_db_bytes,
             reserve_users: true,
+            untrusted: self.scratch,
             meter: Meter::new(budget, Some(h.gate.clone())),
         }
     }
@@ -677,6 +698,9 @@ impl Service {
             }
             "undo" => {
                 let a: Undo = parse(args)?;
+                if self.hosted.is_some() {
+                    self.refuse_schema_undo(a.id)?;
+                }
                 let mut out = self.run(&self.cli(false, false), None, setup(), |app| {
                     app.say(crate::capitalize(&app.store.undo(a.id, a.cascade)?));
                     Ok(())
@@ -686,6 +710,28 @@ impl Service {
             }
             _ => Err(Failure::new(404, format!("no command named {name}"))),
         }
+    }
+
+    /// On a server for many databases the backend changes the schema itself, from the DDL a
+    /// compilation returns, so TUD undoes no schema change there: not an operation that had
+    /// one, and so never by restoring a snapshot (which only such an undo does, `cascade` or
+    /// not). Undoing an operation that only changed rows is still offered.
+    fn refuse_schema_undo(&self, id: i64) -> Result<(), Failure> {
+        let ws = self.workspace().map_err(|e| Failure::failed(&e))?;
+        let store =
+            Store::open(&ws.db_path(), ws.snapshot_dir()).map_err(|e| Failure::failed(&e))?;
+        if store.op_had_ddl(id).map_err(|e| Failure::failed(&e))? == Some(true) {
+            let mut f = Failure::new(
+                409,
+                format!(
+                    "operation #{id} changed the schema, and schema changes aren't undone here: \
+                     the backend applies them and reverts them itself. Nothing was changed"
+                ),
+            );
+            f.body["code"] = "schema_undo_refused".into();
+            return Err(f);
+        }
+        Ok(())
     }
 
     /// The options of one command, as if they had come from the command line.
@@ -845,6 +891,17 @@ impl Service {
         self.run(&self.cli(a.explain, a.no_cache), max_rows, setup, |app| {
             app.command(mode, &a.request)
         })
+    }
+
+    /// Checks a `prepare` brief (with its `budget`, if any) as `call` would, without running
+    /// anything.
+    pub fn check_brief(args: &Value) -> Result<(), Failure> {
+        if !args.is_object() {
+            return Err(Failure::bad("`brief` must be a JSON object"));
+        }
+        let (args, _) = take_budget(args)?;
+        let mut brief: prepare::Brief = parse(&args)?;
+        brief.validate().map_err(Failure::bad)
     }
 
     fn prepare(&self, mut brief: prepare::Brief, setup: Setup) -> Result<Value, Failure> {
@@ -1097,6 +1154,7 @@ pub mod tests {
             lock: Mutex::new(()),
             logins_file: Some(dir.join("home/logins.toml")),
             hosted: None,
+            scratch: false,
             model: Mutex::new(None),
         }
     }

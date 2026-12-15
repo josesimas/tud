@@ -27,6 +27,10 @@ tiny_http = "0.12"
 toml = "1.2.3"
 ureq = { version = "3.5.2", features = ["json"] }
 
+[dev-dependencies]
+# Tests register a function of their own on a connection (an untrusted seed's schema may not call it).
+rusqlite = { version = "0.43.0", features = ["functions"] }
+
 [profile.release]
 lto = true
 strip = true

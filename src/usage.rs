@@ -268,6 +268,11 @@ impl Gate {
         }
     }
 
+    /// How many commands may hold or wait for a slot at once.
+    pub fn capacity(&self) -> usize {
+        self.slots + self.queue
+    }
+
     /// For `GET /health`.
     pub fn health(&self) -> Value {
         let s = self.lock();

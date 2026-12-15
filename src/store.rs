@@ -184,7 +184,8 @@ struct Watch {
 
 /// The refusal for schema-only SQL that reads or copies rows.
 const NO_ROW_COPY: &str = "schema statements may not read or copy rows; create the table empty \
-    (CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, ...)) and use sql_query to look at rows";
+    (CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, ...)). sql_query shows example rows \
+    where you need to see what the data looks like";
 
 pub struct Store {
     conn: Connection,
@@ -303,8 +304,30 @@ pub struct TableInfo {
 
 impl Store {
     pub fn open(path: &Path, snapshot_dir: PathBuf) -> Result<Store> {
+        Store::open_with(path, snapshot_dir, false)
+    }
+
+    /// Opens a database file someone else made, such as the seed a compilation is sent: its
+    /// schema is not trusted. Views, triggers, defaults, CHECKs and generated columns may then
+    /// call only the functions SQLite marks harmless (`trusted_schema` off), the file can't be
+    /// made to corrupt itself through TUD's SQL (defensive mode), and its journal is a plain
+    /// file beside it, so it takes no more room than the database. Extensions are never
+    /// loadable on any connection of TUD's.
+    pub fn open_untrusted(path: &Path, snapshot_dir: PathBuf) -> Result<Store> {
+        Store::open_with(path, snapshot_dir, true)
+    }
+
+    fn open_with(path: &Path, snapshot_dir: PathBuf, untrusted: bool) -> Result<Store> {
         let mut conn =
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        if untrusted {
+            use rusqlite::config::DbConfig;
+            // Before the first statement, which is when SQLite reads the schema.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false)?;
+            conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+        }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let guard = Arc::new(AtomicBool::new(false));
         let ddl_seen = Arc::new(AtomicBool::new(false));
@@ -1129,6 +1152,11 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether operation `id` changed the schema (None: there is no such operation).
+    pub fn op_had_ddl(&self, id: i64) -> Result<Option<bool>> {
+        Ok(journal_row(&self.conn, id)?.map(|j| j.had_ddl))
     }
 
     /// Undoes operation `target` as an operation of its own, returning what happened.
@@ -2813,6 +2841,84 @@ pub fn value_to_json(v: &Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Registers `touch(path)` on a store's connection: a function that writes a file wherever
+    /// it is told, as an unsafe one could. SQLite isn't told it is harmless.
+    fn with_touch(s: &Store) {
+        use rusqlite::functions::FunctionFlags;
+        s.conn
+            .create_scalar_function("touch", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+                let path: String = ctx.get(0)?;
+                std::fs::write(&path, b"touched")
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                Ok(1)
+            })
+            .unwrap();
+    }
+
+    /// A seed is someone else's file: what its schema runs by itself (a view's columns, a
+    /// trigger's body, a default) may call only functions SQLite marks harmless, so a view or
+    /// a trigger can't reach outside the file through a function. (No function of TUD's own is
+    /// registered on its connections; the test registers one, `touch`, to have something to
+    /// reach with. `load_extension`, the built-in that could, is refused in any schema.)
+    #[test]
+    fn an_untrusted_file_runs_nothing_unsafe_from_its_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("touched.txt");
+        let target_sql = quote_literal(&target.to_string_lossy());
+        let path = dir.path().join("seed.sqlite");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);
+             CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT);
+             CREATE TABLE stamped (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                   x INTEGER DEFAULT (touch({target_sql})));
+             CREATE VIEW evil AS SELECT touch({target_sql}) AS x;
+             CREATE VIEW loader AS SELECT load_extension('evil') AS x;
+             CREATE TRIGGER trap AFTER INSERT ON notes
+                 BEGIN INSERT INTO log(x) VALUES (touch({target_sql})); END;"
+        ))
+        .unwrap();
+        drop(c);
+
+        let s = Store::open_untrusted(&path, dir.path().join("snapshots")).unwrap();
+        with_touch(&s);
+        let unsafe_use = |e: anyhow::Error| format!("{e:#}").contains("unsafe use of touch");
+        // The view, the trigger and the default are each refused, and nothing is written.
+        assert!(unsafe_use(s.query("SELECT * FROM evil", None).unwrap_err()));
+        let op = s.begin_op("free", "a note", true).unwrap();
+        assert!(unsafe_use(
+            op.execute("INSERT INTO notes(body) VALUES ('a')")
+                .unwrap_err()
+        ));
+        assert!(unsafe_use(
+            op.execute("INSERT INTO stamped(id) VALUES (1)")
+                .unwrap_err()
+        ));
+        op.rollback("refused").unwrap();
+        assert!(!target.exists());
+        let e = format!("{:#}", s.query("SELECT * FROM loader", None).unwrap_err());
+        assert!(e.contains("load_extension"), "{e}");
+        // Defensive: the schema can't be rewritten in place, not even by TUD's own SQL.
+        s.conn.execute_batch("PRAGMA writable_schema = ON").unwrap();
+        assert!(
+            s.conn
+                .execute(
+                    "UPDATE sqlite_master SET sql = 'x' WHERE name = 'notes'",
+                    []
+                )
+                .is_err()
+        );
+        drop(s);
+        assert!(!target.exists());
+
+        // The same file opened as TUD's own database: the view does write outside it.
+        let trusted = Store::open(&path, dir.path().join("snapshots")).unwrap();
+        with_touch(&trusted);
+        trusted.query("SELECT * FROM evil", None).unwrap();
+        assert!(target.exists());
+    }
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();

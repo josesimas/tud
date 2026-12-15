@@ -403,6 +403,9 @@ struct Setup {
     max_db_bytes: Option<u64>,
     /// `users` is TLB's even before its view exists (a server for many databases).
     reserve_users: bool,
+    /// The database file came from someone else (a compilation's seed): see
+    /// `Store::open_untrusted`.
+    untrusted: bool,
     meter: usage::Meter,
 }
 
@@ -415,7 +418,10 @@ fn capture(
     setup: Setup,
     work: impl FnOnce(&App) -> Result<()>,
 ) -> Result<(Reply, Result<()>)> {
-    let store = Store::open(&ws.db_path(), ws.snapshot_dir())?;
+    let store = match setup.untrusted {
+        true => Store::open_untrusted(&ws.db_path(), ws.snapshot_dir())?,
+        false => Store::open(&ws.db_path(), ws.snapshot_dir())?,
+    };
     if let Some(retention) = setup.retention {
         store.set_retention(retention);
     }
