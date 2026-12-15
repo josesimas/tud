@@ -3141,6 +3141,77 @@ pub mod tests {
         assert!(seen.lock().unwrap().is_empty(), "the model was asked");
     }
 
+    /// A question of an app's database in root mode (`select`, what the backend's `/_/ask`
+    /// sends) writes nothing to the app's file: no history, no cached answer, nothing of the
+    /// request's text. Neither the file's bytes nor `PRAGMA data_version`, read on a
+    /// connection kept open across the questions, change: whether the question is SQL (no
+    /// model) or words the model answers, and whether or not the model tries to write.
+    #[test]
+    fn a_select_in_root_mode_leaves_the_apps_database_file_as_it_was() {
+        let root = tempfile::tempdir().unwrap();
+        let (at, state) = start_root(root.path(), "http://127.0.0.1:9");
+        assert_eq!(init(&at, "app-one").0, 201);
+        let app = root.path().join("app-one");
+        let db = app.join("db.sqlite");
+        let store = Store::open(&db, app.join(".tud/snapshots")).unwrap();
+        let op = store.begin_op("free", "make notes", true).unwrap();
+        op.execute(NOTES.trim_end_matches(';')).unwrap();
+        op.execute("INSERT INTO notes(body) VALUES ('a'), ('b')")
+            .unwrap();
+        op.commit("made notes").unwrap();
+        drop(store);
+        let kept = rusqlite::Connection::open(&db).unwrap();
+        let version = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        let ops = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM _tud_ops", [], |r| r.get(0))
+                .unwrap()
+        };
+        let (bytes, before, ops_before) = (std::fs::read(&db).unwrap(), version(&kept), ops(&kept));
+        let url = format!("{at}/db/app-one/select");
+
+        // SQL: answered without a model.
+        let ask = r#"{"request": "SELECT count(*) AS n FROM notes", "read_only": true}"#;
+        let (status, v) = send_with("POST", &url, TOKEN, Some(ask));
+        assert_eq!((status, &v["rows"][0]["n"]), (200, &json!(2)), "{v}");
+        // Words, twice (a second time would come from the cache if one were kept); the model
+        // first tries to write, then answers with a query.
+        for _ in 0..2 {
+            state
+                .pool
+                .get("app-one")
+                .ok()
+                .unwrap()
+                .script(Box::new(Scripted::new(vec![
+                    vec![(
+                        "sql_execute",
+                        json!({"sql": "INSERT INTO notes(body) VALUES ('planted')"}),
+                    )],
+                    vec![(
+                        "return_query",
+                        json!({"sql": "SELECT count(*) AS n FROM notes"}),
+                    )],
+                ])));
+            let ask = r#"{"request": "how many notes are there", "read_only": true}"#;
+            let (status, v) = send_with("POST", &url, TOKEN, Some(ask));
+            assert_eq!((status, &v["rows"][0]["n"]), (200, &json!(2)), "{v}");
+        }
+
+        assert_eq!(version(&kept), before, "the file was written");
+        assert_eq!(ops(&kept), ops_before, "the history was written");
+        assert!(
+            std::fs::read(&db).unwrap() == bytes,
+            "the file's bytes changed"
+        );
+        let text = String::from_utf8_lossy(&std::fs::read(&db).unwrap()).to_string();
+        assert!(
+            !text.contains("how many notes"),
+            "the request's text is in the file"
+        );
+    }
+
     #[test]
     fn scratch_folders_left_by_a_stopped_process_are_swept_and_fresh_ones_kept() {
         let dir = tempfile::tempdir().unwrap();

@@ -204,6 +204,8 @@ pub struct Store {
     size_limit: Cell<Option<u64>>,
     /// Something failed because the file reached `size_limit`.
     full: Cell<bool>,
+    /// Nothing is written to the file (`Store::unrecorded`).
+    unrecorded: Cell<bool>,
 }
 
 type Reads = Arc<Mutex<Option<BTreeSet<String>>>>;
@@ -357,6 +359,7 @@ impl Store {
             retention: Cell::new(Retention::default()),
             size_limit: Cell::new(None),
             full: Cell::new(false),
+            unrecorded: Cell::new(false),
         };
         store.migrate()?;
         if store.users_view_sql()?.is_some() {
@@ -457,6 +460,21 @@ impl Store {
             .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))?;
         self.size_limit.set(Some(bytes));
         Ok(())
+    }
+
+    /// From now on this connection writes nothing to the file: operations are neither
+    /// journaled nor kept in the history (`_tud_ops`), and SQLite refuses any write
+    /// (`query_only`). For a question asked of an app's database on a server for many
+    /// databases: the app's file is the backend's, and a question leaves it as it was.
+    pub fn unrecorded(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA query_only = 1")?;
+        self.unrecorded.set(true);
+        Ok(())
+    }
+
+    /// Whether `unrecorded` was set.
+    pub fn is_unrecorded(&self) -> bool {
+        self.unrecorded.get()
     }
 
     /// The size limit, if a write has run into it.
@@ -1172,11 +1190,21 @@ impl Store {
     /// Starts an operation. Mutating operations snapshot the database first (schema changes
     /// can't be undone from a changeset) and record their data changes in a session.
     pub fn begin_op(&self, verb: &str, input: &str, mutating: bool) -> Result<Op<'_>> {
-        self.conn.execute(
-            "INSERT INTO _tud_ops(verb, input, status) VALUES (?1, ?2, 'running')",
-            params![verb, input],
-        )?;
-        let id = self.conn.last_insert_rowid();
+        let unrecorded = self.unrecorded.get();
+        if unrecorded && mutating {
+            bail!("this command is read-only; data cannot be changed here");
+        }
+        // Unrecorded, an operation has no row in the history, and its id is 0.
+        let id = match unrecorded {
+            true => 0,
+            false => {
+                self.conn.execute(
+                    "INSERT INTO _tud_ops(verb, input, status) VALUES (?1, ?2, 'running')",
+                    params![verb, input],
+                )?;
+                self.conn.last_insert_rowid()
+            }
+        };
         // In WAL mode the copy waits until commit, and is made only if the operation can't be
         // undone without one (see `Op::commit`). Otherwise it is made now, as it always was.
         let lazy = mutating && self.wal()?;
@@ -2052,6 +2080,11 @@ impl<'s> Op<'s> {
     pub fn commit(self, summary: &str) -> Result<()> {
         self.done.set(true);
         let conn = &self.store.conn;
+        if self.store.unrecorded.get() {
+            // A read: nothing to journal, keep or prune.
+            conn.execute_batch("COMMIT")?;
+            return Ok(());
+        }
         if let Some(session) = self.session.borrow_mut().as_mut() {
             let had_ddl = self.had_ddl.get();
             // A session can't describe changes to a table that has since lost columns (after a
@@ -2154,6 +2187,9 @@ impl<'s> Op<'s> {
     fn finish_rollback(&self, reason: &str) -> Result<()> {
         let conn = &self.store.conn;
         conn.execute_batch("ROLLBACK")?;
+        if self.store.unrecorded.get() {
+            return Ok(());
+        }
         conn.execute(
             "UPDATE _tud_ops SET status = 'rolled_back', summary = ?1, usage = ?3 WHERE id = ?2",
             params![reason, self.id, self.usage_text()],

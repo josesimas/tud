@@ -626,6 +626,8 @@ impl Service {
             max_db_bytes: caller.max_db_bytes,
             reserve_users: true,
             untrusted: self.scratch,
+            // A question of an app's database leaves its file as it was: no history, no cache.
+            unrecorded: read_only,
             meter: Meter::new(budget, Some(h.gate.clone())),
         }
     }

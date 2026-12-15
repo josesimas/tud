@@ -406,6 +406,9 @@ struct Setup {
     /// The database file came from someone else (a compilation's seed): see
     /// `Store::open_untrusted`.
     untrusted: bool,
+    /// Write nothing to the database file: no history, no cache (`Store::unrecorded`). A
+    /// server for many databases asks the app's database questions this way.
+    unrecorded: bool,
     meter: usage::Meter,
 }
 
@@ -430,6 +433,9 @@ fn capture(
     }
     if let Some(bytes) = setup.max_db_bytes {
         store.limit_size(bytes)?;
+    }
+    if setup.unrecorded {
+        store.unrecorded()?;
     }
     let app = App {
         ws,
@@ -701,9 +707,10 @@ impl App<'_> {
         &self.ws.config.cache
     }
 
-    /// Whether to look in the cache (new answers are remembered either way).
+    /// Whether to look in the cache (new answers are remembered either way, unless nothing
+    /// is written: `Setup::unrecorded`).
     fn use_cache(&self) -> bool {
-        self.cache().enabled && !self.cli.no_cache
+        self.cache().enabled && !self.cli.no_cache && !self.store.is_unrecorded()
     }
 
     fn insert(&self, input: &[String]) -> Result<()> {
@@ -985,7 +992,8 @@ impl App<'_> {
             }
         };
         // Only answers that changed nothing can be given again without the model.
-        let reusable = answers && !op.changed() && self.cache().enabled;
+        let reusable =
+            answers && !op.changed() && self.cache().enabled && !self.store.is_unrecorded();
         let op_id = op.id;
         match &outcome {
             Outcome::Reply(msg) => {
