@@ -12,6 +12,10 @@ use crate::store::Store;
 const EXPECT: &[&str] = &["one", "optional", "many", "none"];
 const REASONS: &[&str] = &["ambiguous", "duplicate", "unsupported"];
 const INPUT_PARTS: &[&str] = &["path", "query", "body"];
+/// The status a step's `otherwise` may choose, and the most characters of its message: as the
+/// backend (TLB's `contract::OTHERWISE_STATUSES`, `OTHERWISE_MESSAGE_MOST`), which decides.
+const OTHERWISE_STATUS: u64 = 409;
+const OTHERWISE_MESSAGE_MOST: usize = 120;
 
 /// Whether `s` can be a parameter or step name: a letter or `_`, then letters, digits and `_`.
 pub fn is_name(s: &str) -> bool {
@@ -142,6 +146,8 @@ pub fn check_plan(
     let mut binds_caller = false;
     // The request's names each step binds, so `input` can be held to them.
     let mut bound: Vec<(&str, String)> = Vec::new();
+    // Whether a step with expect: one and no otherwise came before: one with otherwise needs it.
+    let mut finds_the_row = false;
     for (i, step) in steps.iter().enumerate() {
         let name = step["name"]
             .as_str()
@@ -257,6 +263,39 @@ pub fn check_plan(
                 out["columns"] = step["columns"].clone();
             }
             _ => bail!("step {name}: `columns` is an object such as {{\"done\": \"boolean\"}}"),
+        }
+        match &step["otherwise"] {
+            Json::Null => finds_the_row |= expect == "one",
+            Json::Object(o) => {
+                if expect != "one" {
+                    bail!(
+                        "step {name}: only a step with expect: one may have `otherwise` (it is \
+                         answered when the step finds no row)"
+                    );
+                }
+                if !finds_the_row {
+                    bail!(
+                        "step {name} has `otherwise` and no step before it finds the row: put a \
+                         step with expect: one and no otherwise first (SELECT id FROM <table> \
+                         WHERE id = :id AND <the caller's condition>), so that a row that isn't \
+                         there or isn't the caller's is answered 404"
+                    );
+                }
+                if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "status" | "message")) {
+                    bail!("step {name}: `otherwise` has status and message only, not {k}");
+                }
+                if o.get("status").and_then(Json::as_u64) != Some(OTHERWISE_STATUS) {
+                    bail!("step {name}: `otherwise.status` is 409; a step can't choose another");
+                }
+                let message = o.get("message").and_then(Json::as_str).unwrap_or_default();
+                otherwise_message(message)
+                    .map_err(|why| anyhow!("step {name}: `otherwise.message` {why}"))?;
+                out["otherwise"] = json!({ "status": OTHERWISE_STATUS, "message": message });
+            }
+            _ => bail!(
+                "step {name}: `otherwise` is an object such as {{\"status\": 409, \"message\": \
+                 \"The client still has entries.\"}}"
+            ),
         }
         reads.extend(info.reads);
         writes.extend(info.writes);
@@ -381,6 +420,41 @@ pub fn check_plan(
         "output": { "status": status, "body": body },
         "tables": { "reads": reads, "writes": writes },
     }))
+}
+
+/// Whether a step's `otherwise.message` is fixed text the backend takes: one line of at most
+/// `OTHERWISE_MESSAGE_MOST` characters, letters, digits, spaces and plain punctuation, with no
+/// value put in it. Err says why not, without quoting it.
+fn otherwise_message(message: &str) -> Result<(), String> {
+    if message.trim().is_empty() {
+        return Err("is missing: one sentence saying why the call can't be done".into());
+    }
+    if message.chars().count() > OTHERWISE_MESSAGE_MOST {
+        return Err(format!("is longer than {OTHERWISE_MESSAGE_MOST} characters"));
+    }
+    const PUNCTUATION: &str = " .,;:!?'()-%";
+    // Beyond ASCII only Latin letters with their accents (U+00C0 to U+024F): no script that
+    // runs right to left, no invisible filler, no combining mark, no look-alike of another
+    // script (R13-1). Tightening later would refuse contracts that exist; loosening won't.
+    let latin = |c: char| ('\u{00C0}'..='\u{024F}').contains(&c) && c.is_alphabetic();
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric() || PUNCTUATION.contains(c) || latin(c)
+    };
+    if let Some(c) = message.chars().find(|c| !plain(*c)) {
+        return Err(match c {
+            '\n' | '\r' => "has more than one line".into(),
+            '$' | '{' | '}' => "puts a value in ($ or braces): it is the same text for every call".into(),
+            _ => "has a character other than Latin letters, digits, spaces and plain punctuation (. , ; : ! ? ' ( ) - %)".into(),
+        });
+    }
+    if message.trim() != message {
+        return Err("starts or ends with a space".into());
+    }
+    let chars: Vec<char> = message.chars().collect();
+    if chars.windows(2).any(|w| w[0] == ':' && (w[1].is_ascii_alphabetic() || w[1] == '_')) {
+        return Err("names a parameter (:name): it is the same text for every call".into());
+    }
+    Ok(())
 }
 
 fn names_or_none<'a>(names: impl Iterator<Item = &'a str>) -> String {

@@ -1678,4 +1678,52 @@ pub mod tests {
         assert_eq!(out["outcome"], "plan");
         assert!(error_after(&p, 0).contains("'milk'"));
     }
+
+    /// A step may choose 409 with a fixed message (`otherwise`) only with expect: one, after a
+    /// step with expect: one and no otherwise that finds the row; the plan given back keeps it as
+    /// the backend reads it. Checked here so a model hears early what the backend refuses.
+    #[test]
+    fn a_step_may_choose_409_after_a_step_that_finds_the_row() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute(TODOS).unwrap();
+        op.commit("set up").unwrap();
+        let rules = crate::agent::PlanRules {
+            params: vec!["id".into(), "auth_user".into(), "auth_role".into()],
+            method: "DELETE".into(),
+            path: "/todos/{id}".into(),
+            ..Default::default()
+        };
+        let find = json!({ "name": "todo", "expect": "one", "sql": "SELECT id FROM todos WHERE id = :id AND owner_id = :auth_user" });
+        let guard = |otherwise: Value, expect: &str| json!({ "name": "gone", "expect": expect, "otherwise": otherwise,
+            "sql": "DELETE FROM todos WHERE id = :id AND owner_id = :auth_user AND done = 1 RETURNING id" });
+        let plan = |steps: Value| json!({ "steps": steps,
+            "input": { "path": { "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"] } },
+            "output": { "status": 200, "body": "$gone" } });
+        let ok = json!({ "status": 409, "message": "Only a done todo can be removed." });
+        let checked = crate::agent::check_plan(&s, &plan(json!([find, guard(ok.clone(), "one")])), &rules, &[]).unwrap();
+        assert_eq!(checked["steps"][0].get("otherwise"), None);
+        assert_eq!(checked["steps"][1]["otherwise"], ok);
+        let with = |o: Value| json!({ "status": 409, "message": o });
+        for (steps, said) in [
+            (json!([guard(ok.clone(), "one")]), "no step before it finds the row"),
+            (json!([find, { "name": "maybe", "expect": "optional", "otherwise": ok, "sql": "SELECT id FROM todos WHERE id = :id AND owner_id = :auth_user AND done = 1" }]), "only a step with expect: one"),
+            (json!([find, guard(json!({ "status": 422, "message": "No." }), "one")]), "is 409"),
+            (json!([find, guard(json!({ "status": 409 }), "one")]), "is missing"),
+            (json!([find, guard(json!({ "status": 409, "message": "No.", "code": "gone" }), "one")]), "status and message only"),
+            (json!([find, guard(with(json!("Todo :id is not done.")), "one")]), "names a parameter"),
+            (json!([find, guard(with(json!("Todo ${id} is not done.")), "one")]), "puts a value in"),
+            (json!([find, guard(with(json!("Not done.
+Try later.")), "one")]), "more than one line"),
+            (json!([find, guard(with(json!("x".repeat(121))), "one")]), "longer than 120"),
+            (json!([find, guard(with(json!("<b>No</b>")), "one")]), "plain punctuation"),
+            (json!([find, guard(json!("409"), "one")]), "is an object"),
+        ] {
+            let e = crate::agent::check_plan(&s, &plan(steps), &rules, &[]).unwrap_err().to_string();
+            assert!(e.contains(said), "{said}: {e}");
+        }
+        // Latin letters with their accents are plain text.
+        let accented = with(json!("O cliente ainda tem lançamentos."));
+        assert!(crate::agent::check_plan(&s, &plan(json!([find, guard(accented, "one")])), &rules, &[]).is_ok());
+    }
 }

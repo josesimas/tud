@@ -183,7 +183,12 @@ fn all() -> Vec<ToolDef> {
                     "sql": {"type": "string", "description": "One statement with :named parameters."},
                     "expect": {"type": "string", "enum": ["one", "optional", "many", "none"]},
                     "columns": {"type": "object", "description": "How to present columns SQLite has no type for, e.g. {\"done\": \"boolean\", \"tags\": \"json\"}.",
-                        "additionalProperties": {"type": "string", "enum": ["boolean", "json"]}}
+                        "additionalProperties": {"type": "string", "enum": ["boolean", "json"]}},
+                    "otherwise": {"type": "object", "description": "Only on a step with expect: one that tests a condition on the rows, after a step with expect: one and no otherwise that finds the row: what the call answers when this step finds no row, instead of 404. Nothing the call wrote is kept.",
+                        "properties": {
+                            "status": {"type": "integer", "enum": [409]},
+                            "message": {"type": "string", "maxLength": 120, "description": "One plain sentence, the same for every call: no :name, $, braces or values in it."}
+                        }, "required": ["status", "message"], "additionalProperties": false}
                 }, "required": ["name", "sql", "expect"]}},
                 "input": {"type": "object", "description": "A JSON Schema for each part of the request that is used.", "properties": {
                     "path": {"type": "object"},

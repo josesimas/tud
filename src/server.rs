@@ -661,8 +661,10 @@ struct Root {
     next_model: Mutex<Option<Box<dyn crate::llm::Provider + Send>>>,
 }
 
-/// The version of `compile`'s request and answer, which `/health` advertises.
-pub const COMPILE_VERSION: u64 = 1;
+/// The version of `compile`'s request and answer, which `/health` advertises. 2: a plan's step
+/// may carry `otherwise` (a chosen 409), which a backend of version 1 doesn't take; a request
+/// of another version is refused whole (`bad_compile_version`), never half understood.
+pub const COMPILE_VERSION: u64 = 2;
 
 /// The largest seed a compilation takes when the request doesn't say (`X-Max-Db-Bytes`).
 const DEFAULT_SEED_BYTES: u64 = 8 << 20;
@@ -1874,7 +1876,7 @@ pub mod tests {
 
     fn compile_body(brief: &Value, seed: &[u8]) -> String {
         let seed = base64::engine::general_purpose::STANDARD.encode(seed);
-        json!({ "compile_version": 1, "brief": brief, "database_base64": seed }).to_string()
+        json!({ "compile_version": COMPILE_VERSION, "brief": brief, "database_base64": seed }).to_string()
     }
 
     fn compile_with(
@@ -2854,7 +2856,7 @@ pub mod tests {
                 "plan" => {
                     assert_eq!(v["outcome"], "plan");
                     assert_eq!(v["ddl"], json!([]));
-                    assert_eq!(v["compile_version"], 1);
+                    assert_eq!(v["compile_version"], COMPILE_VERSION);
                     assert_eq!(v["tables"], json!({"reads": ["notes"], "writes": []}));
                 }
                 "plan with ddl" => {
@@ -2885,7 +2887,7 @@ pub mod tests {
                 "refusal" => {
                     assert_eq!(v["outcome"], "refuse");
                     assert_eq!(v["ddl"], json!([]));
-                    assert_eq!(v["compile_version"], 1);
+                    assert_eq!(v["compile_version"], COMPILE_VERSION);
                 }
                 "budget" => assert_eq!(v["budget_exceeded"], "max_turns"),
                 "full" => assert_eq!(v["size_limit_bytes"], json!(seed.len())),
@@ -2979,7 +2981,9 @@ pub mod tests {
         };
         let body = |version: Value, database: &str| json!({"compile_version": version, "brief": brief_x(), "database_base64": database});
 
-        for version in [json!(0), json!(2), json!("1"), json!(1.0), Value::Null] {
+        // 1: a backend from before `otherwise`, which this server would answer with plans it
+        // can't read.
+        for version in [json!(0), json!(1), json!(3), json!("2"), json!(2.0), Value::Null] {
             let (status, v) = post(TOKEN, body(version.clone(), &encoded));
             assert_eq!(
                 (status, &v["code"]),
@@ -2993,22 +2997,22 @@ pub mod tests {
         );
         assert_eq!((status, &v["code"]), (400, &json!("bad_compile_version")));
         // Nothing unknown, and a brief as `prepare` takes it.
-        let mut extra = body(json!(1), &encoded);
+        let mut extra = body(json!(COMPILE_VERSION), &encoded);
         extra["op_id"] = 1.into();
         assert_eq!(post(TOKEN, extra).0, 400);
-        let mut wrong = body(json!(1), &encoded);
+        let mut wrong = body(json!(COMPILE_VERSION), &encoded);
         wrong["brief"]["params"] = json!(["no good"]);
         assert_eq!(post(TOKEN, wrong).0, 400);
-        let (status, v) = post(TOKEN, body(json!(1), "not base64!"));
+        let (status, v) = post(TOKEN, body(json!(COMPILE_VERSION), "not base64!"));
         assert_eq!((status, &v["code"]), (400, &json!("bad_database")), "{v}");
         let text = base64::engine::general_purpose::STANDARD.encode("just some text, no database");
-        let (status, v) = post(TOKEN, body(json!(1), &text));
+        let (status, v) = post(TOKEN, body(json!(COMPILE_VERSION), &text));
         assert_eq!((status, &v["code"]), (400, &json!("bad_database")), "{v}");
         // Over the limit the request sets, or the 8 MiB one when it sets none.
         let small = (seed.len() - 1).to_string();
         let (status, v) = post(
             &[TOKEN[0], ("X-Max-Db-Bytes", &small[..])],
-            body(json!(1), &encoded),
+            body(json!(COMPILE_VERSION), &encoded),
         );
         assert_eq!(
             (status, &v["code"]),
@@ -3018,7 +3022,7 @@ pub mod tests {
         let mut big = seed.clone();
         big.resize((8 << 20) + 1, 0);
         let big = base64::engine::general_purpose::STANDARD.encode(&big);
-        let (status, v) = post(TOKEN, body(json!(1), &big));
+        let (status, v) = post(TOKEN, body(json!(COMPILE_VERSION), &big));
         assert_eq!(
             (status, &v["code"]),
             (413, &json!("database_too_large")),
@@ -3028,7 +3032,7 @@ pub mod tests {
         let mut damaged = seed.clone();
         damaged[16..].iter_mut().for_each(|b| *b = 0xEE);
         let damaged = base64::engine::general_purpose::STANDARD.encode(&damaged);
-        let (status, v) = post(TOKEN, body(json!(1), &damaged));
+        let (status, v) = post(TOKEN, body(json!(COMPILE_VERSION), &damaged));
         assert_eq!((status, &v["code"]), (400, &json!("bad_database")), "{v}");
         assert!(!v.to_string().contains("tud-compile-"), "{v}");
         // No such app, and the wrong method.
@@ -3036,7 +3040,7 @@ pub mod tests {
             "POST",
             &format!("{at}/db/nobody/compile"),
             TOKEN,
-            Some(&body(json!(1), &encoded).to_string()),
+            Some(&body(json!(COMPILE_VERSION), &encoded).to_string()),
         );
         assert_eq!(status, 404);
         assert_eq!(send_with("GET", &url, TOKEN, None).0, 405);
@@ -3055,7 +3059,7 @@ pub mod tests {
 
         // What a backend checks before it sends one, without a token; and what is offered.
         let (status, v) = send("GET", &format!("{at}/health"), None, None);
-        assert_eq!((status, &v["compile_version"]), (200, &json!(1)));
+        assert_eq!((status, &v["compile_version"]), (200, &json!(COMPILE_VERSION)));
         let (_, index) = send_with("GET", &at, TOKEN, None);
         let paths: Vec<&str> = index["commands"]
             .as_array()
