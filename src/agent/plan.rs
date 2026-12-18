@@ -422,6 +422,14 @@ pub fn check_plan(
     }))
 }
 
+/// Letters of U+00C0 to U+024F that look like ASCII punctuation or a digit (TLB's R14-8): the
+/// clicks ǀ ǁ ǂ ǃ (`|`, `||`, `‡`, `!`), the glottal stops Ɂ ɂ (`?`), and the tone letters, ezh
+/// and the like that read as digits. The same list as TLB's `verify::LOOKS_LIKE_ASCII`.
+pub(crate) const LOOKS_LIKE_ASCII: [char; 23] = [
+    '\u{0184}', '\u{0185}', '\u{0196}', '\u{01A7}', '\u{01A8}', '\u{01B7}', '\u{01B8}', '\u{01B9}', '\u{01BA}', '\u{01BB}', '\u{01BC}', '\u{01BD}',
+    '\u{01BE}', '\u{01C0}', '\u{01C1}', '\u{01C2}', '\u{01C3}', '\u{01EE}', '\u{01EF}', '\u{0222}', '\u{0223}', '\u{0241}', '\u{0242}',
+];
+
 /// Whether a step's `otherwise.message` is fixed text the backend takes: one line of at most
 /// `OTHERWISE_MESSAGE_MOST` characters, letters, digits, spaces and plain punctuation, with no
 /// value put in it. Err says why not, without quoting it.
@@ -436,7 +444,7 @@ fn otherwise_message(message: &str) -> Result<(), String> {
     // Beyond ASCII only Latin letters with their accents (U+00C0 to U+024F): no script that
     // runs right to left, no invisible filler, no combining mark, no look-alike of another
     // script (R13-1). Tightening later would refuse contracts that exist; loosening won't.
-    let latin = |c: char| ('\u{00C0}'..='\u{024F}').contains(&c) && c.is_alphabetic();
+    let latin = |c: char| ('\u{00C0}'..='\u{024F}').contains(&c) && c.is_alphabetic() && !LOOKS_LIKE_ASCII.contains(&c);
     let plain = |c: char| {
         c.is_ascii_alphanumeric() || PUNCTUATION.contains(c) || latin(c)
     };

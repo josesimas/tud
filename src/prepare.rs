@@ -1725,5 +1725,11 @@ Try later.")), "one")]), "more than one line"),
         // Latin letters with their accents are plain text.
         let accented = with(json!("O cliente ainda tem lançamentos."));
         assert!(crate::agent::check_plan(&s, &plan(json!([find, guard(accented, "one")])), &rules, &[]).is_ok());
+        // Letters that look like ASCII punctuation or a digit are not (TLB's R14-8): ǃ (U+01C3)
+        // looks like !, ǀ (U+01C0) like |, Ɂ (U+0241) like ?, ȣ (U+0223) like 8.
+        for c in ['\u{01C3}', '\u{01C0}', '\u{01C1}', '\u{01C2}', '\u{0241}', '\u{0242}', '\u{0223}', '\u{01BD}', '\u{01B7}'] {
+            let e = crate::agent::check_plan(&s, &plan(json!([find, guard(with(json!(format!("Not done{c}"))), "one")])), &rules, &[]).unwrap_err().to_string();
+            assert!(e.contains("plain punctuation"), "U+{:04X}: {e}", c as u32);
+        }
     }
 }
