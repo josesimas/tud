@@ -13,6 +13,10 @@ csv = "1.4.0"
 directories = "6.0.0"
 getrandom = "0.4"
 jsonschema = { version = "0.64.1", default-features = false }
+# jsonschema's own translation of a pattern and the parser of the engine it builds (both already
+# built for jsonschema): a pattern's positions and word boundaries, as the backend reads them.
+jsonschema-regex = "=0.64.1"
+regex-syntax = "0.8.12"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 pdf-extract = "0.12.1"
 ratatui = "0.29"

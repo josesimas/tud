@@ -1494,6 +1494,85 @@ pub mod tests {
         assert_eq!(prepare(&s, &p, &b).unwrap()["outcome"], "plan");
     }
 
+    /// A pattern only a backtracking engine runs (the backend refuses it) is sent back with what
+    /// to write instead; the plan with a linear pattern is taken.
+    #[test]
+    fn a_pattern_that_needs_backtracking_is_sent_back() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute("CREATE TABLE codes (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, owner_id INTEGER NOT NULL)").unwrap();
+        op.commit("set up").unwrap();
+        let plan = |pattern: &str| {
+            (
+                "return_plan",
+                json!({ "steps": [{ "name": "row", "expect": "one",
+                          "sql": "INSERT INTO codes (code, owner_id) VALUES (:code, :auth_user) RETURNING id, code" }],
+                        "input": { "body": { "type": "object", "required": ["code"],
+                                             "properties": { "code": { "type": "string", "pattern": pattern } } } },
+                        "output": { "status": 201, "body": "$row" } }),
+            )
+        };
+        let p = Scripted::new(vec![
+            vec![plan(r"^([A-Z]{2})-\1$")],
+            vec![plan("^(?=[A-Z]).*$")],
+            vec![plan("^[A-Z]{2}-[0-9]{4}$")],
+        ]);
+        let b = brief(json!({
+            "route": { "method": "POST", "path": "/codes" },
+            "sample": { "body": { "code": "AB-1234" } },
+            "params": ["code", "auth_user", "auth_role"],
+            "policy": { "entity": "codes", "owner_column": "owner_id" }
+        }));
+        let out = prepare(&s, &p, &b).unwrap();
+        assert_eq!(out["outcome"], "plan");
+        for turn in [0, 1] {
+            let e = error_after(&p, turn);
+            assert!(e.contains("`input.body` has a pattern that needs a backtracking engine"), "{e}");
+            assert!(e.contains("anchored character classes"), "{e}");
+        }
+    }
+
+    /// A keyword the backend doesn't take ($ref, anyOf as nullable, a long name, uniqueItems
+    /// without maxItems) is sent back with what to write instead; the plan without it is taken.
+    #[test]
+    fn a_keyword_the_backend_doesnt_take_is_sent_back() {
+        let (_d, s) = store();
+        let op = s.begin_op("free", "set up", true).unwrap();
+        op.execute("CREATE TABLE codes (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, owner_id INTEGER NOT NULL)").unwrap();
+        op.commit("set up").unwrap();
+        let plan = |code: serde_json::Value| {
+            (
+                "return_plan",
+                json!({ "steps": [{ "name": "row", "expect": "one",
+                          "sql": "INSERT INTO codes (code, owner_id) VALUES (:code, :auth_user) RETURNING id, code" }],
+                        "input": { "body": { "type": "object", "required": ["code"],
+                                             "properties": { "code": code } } },
+                        "output": { "status": 201, "body": "$row" } }),
+            )
+        };
+        let p = Scripted::new(vec![
+            vec![plan(json!({ "$ref": "#/$defs/code", "$defs": { "code": { "type": "string" } } }))],
+            vec![plan(json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] }))],
+            vec![plan(json!({ "type": "array", "uniqueItems": true }))],
+            vec![plan(json!({ "type": "string", "pattern": format!("^(?:[A-Z]-){{{}}}$", 20_000) }))],
+            vec![plan(json!({ "type": ["string", "null"], "pattern": "^[A-Z]{2}-[0-9]{4}$" }))],
+        ]);
+        let b = brief(json!({
+            "route": { "method": "POST", "path": "/codes" },
+            "sample": { "body": { "code": "AB-1234" } },
+            "params": ["code", "auth_user", "auth_role"],
+            "policy": { "entity": "codes", "owner_column": "owner_id" }
+        }));
+        let out = prepare(&s, &p, &b).unwrap();
+        assert_eq!(out["outcome"], "plan");
+        let said = [error_after(&p, 0), error_after(&p, 1), error_after(&p, 2), error_after(&p, 3)];
+        assert!(said[0].contains("uses $defs (at properties.code)") && said[0].contains("write each schema in place"), "{}", said[0]);
+        assert!(said[1].contains("uses anyOf") && said[1].contains("[\"string\", \"null\"]"), "{}", said[1]);
+        assert!(said[2].contains("uniqueItems") && said[2].contains("maxItems of at most 32"), "{}", said[2]);
+        // Refused for its positions first since round thirty-three (as the backend counts them).
+        assert!(said[3].contains("too large once its counts are written out"), "{}", said[3]);
+    }
+
     #[test]
     fn the_request_the_route_was_made_for_must_pass_the_plans_input() {
         let (_d, s) = store();

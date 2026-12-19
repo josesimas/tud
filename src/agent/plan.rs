@@ -110,6 +110,219 @@ const TYPES: &[&str] = &[
     "object", "array", "string", "integer", "number", "boolean", "null",
 ];
 
+/// The keywords that assert something about a value that an input schema may use: the backend's
+/// allowlist (TLB's `bound::ASSERTIONS`), which refuses to serve a schema with any other. The
+/// same literal list in both repositories, pinned by a test on each side
+/// (`the_input_schema_keywords_are_the_backends`): change both together.
+pub const SCHEMA_ASSERTIONS: [&str; 21] = [
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "const",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minProperties",
+    "maxProperties",
+];
+
+/// The keywords that only say something, anywhere (TLB's `bound::ANNOTATIONS`).
+pub const SCHEMA_ANNOTATIONS: [&str; 5] = ["title", "description", "default", "examples", "$comment"];
+
+/// The one draft the backend reads an input schema as; `$schema` may name it at the root only
+/// (TLB's `bound::DRAFT`).
+pub const SCHEMA_DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// The backend's other limits on an input schema (TLB's `bound`): how deep it nests, the largest
+/// `maxItems` beside `uniqueItems`, a pattern's length and compiled size, a property name's length.
+const SCHEMA_DEPTH_MOST: usize = 16;
+const UNIQUE_ITEMS_MOST: u64 = 32;
+const PATTERN_BYTES_MOST: usize = 1024;
+const REGEX_SIZE_MOST: usize = 256 << 10;
+const REGEX_CACHE_MOST: usize = 256 << 10;
+const NAME_LENGTH_MOST: usize = 64;
+/// The most positions a pattern may have (TLB's `bound::POSITIONS_MOST`): its characters and
+/// classes once counted repetitions are written out (`positions`).
+const POSITIONS_MOST: u64 = 1024;
+/// The longest an input schema may be, written as JSON (TLB's `bound::SCHEMA_BYTES_MOST`).
+const SCHEMA_BYTES_MOST: usize = 64 << 10;
+
+/// A pattern's positions, as the backend counts them (TLB's `bound::positions`, the same code):
+/// its characters and classes with each counted repetition written out (`a{3}` is 3, `[ab]*` is 1,
+/// `(ab|c){2,4}` is 12), read from jsonschema's translation of the pattern. None if it can't be
+/// read.
+fn positions(pattern: &str) -> Option<u64> {
+    use regex_syntax::hir::{Hir, HirKind};
+    fn count(h: &Hir) -> u64 {
+        match h.kind() {
+            HirKind::Empty => 0,
+            HirKind::Literal(l) => l.0.len() as u64,
+            HirKind::Class(_) | HirKind::Look(_) => 1,
+            HirKind::Repetition(r) => {
+                let copies = r.max.map_or(u64::from(r.min) + 1, u64::from).max(1);
+                count(&r.sub).saturating_mul(copies)
+            }
+            HirKind::Capture(c) => count(&c.sub),
+            HirKind::Concat(subs) | HirKind::Alternation(subs) => {
+                subs.iter().map(count).fold(0, u64::saturating_add)
+            }
+        }
+    }
+    let translated = jsonschema_regex::to_rust_regex(pattern).ok()?;
+    let hir = regex_syntax::ParserBuilder::new().nest_limit(250).build().parse(&translated).ok()?;
+    Some(count(&hir))
+}
+
+/// Whether a pattern has a word boundary (`\b`, `\B`), which the backend's matcher can't run (a
+/// lazy DFA can't read a Unicode one past ASCII): TLB's `bound` refuses it.
+fn word_boundary(pattern: &str) -> bool {
+    use regex_syntax::hir::{Hir, HirKind, Look};
+    fn any(h: &Hir) -> bool {
+        match h.kind() {
+            HirKind::Look(l) => matches!(
+                l,
+                Look::WordAscii
+                    | Look::WordAsciiNegate
+                    | Look::WordUnicode
+                    | Look::WordUnicodeNegate
+                    | Look::WordStartAscii
+                    | Look::WordEndAscii
+                    | Look::WordStartUnicode
+                    | Look::WordEndUnicode
+                    | Look::WordStartHalfAscii
+                    | Look::WordEndHalfAscii
+                    | Look::WordStartHalfUnicode
+                    | Look::WordEndHalfUnicode
+            ),
+            HirKind::Repetition(r) => any(&r.sub),
+            HirKind::Capture(c) => any(&c.sub),
+            HirKind::Concat(subs) | HirKind::Alternation(subs) => subs.iter().any(any),
+            _ => false,
+        }
+    }
+    jsonschema_regex::to_rust_regex(pattern)
+        .ok()
+        .and_then(|t| regex_syntax::ParserBuilder::new().nest_limit(250).build().parse(&t).ok())
+        .is_some_and(|hir| any(&hir))
+}
+
+/// What to write instead of a keyword the backend doesn't take (TLB's `bound::instead`).
+fn instead(keyword: &str) -> &'static str {
+    match keyword {
+        "$ref" | "$defs" | "definitions" | "$id" | "id" | "$anchor" | "$dynamicRef"
+        | "$dynamicAnchor" | "$recursiveRef" | "$recursiveAnchor" | "$vocabulary" => {
+            "write each schema in place, where it applies, with no references"
+        }
+        "anyOf" | "oneOf" => {
+            "for a value that may be null, list the types (\"type\": [\"string\", \"null\"]); \
+             for one of several values, use enum"
+        }
+        "allOf" => "write the keywords together in one schema",
+        "not" => "say what is allowed instead, with enum, minimum, maximum or pattern",
+        "nullable" => "list the types instead: \"type\": [\"string\", \"null\"]",
+        "if" | "then" | "else" | "dependentRequired" | "dependentSchemas" | "dependencies" => {
+            "say only each field's own shape here; a rule across fields belongs in the statements"
+        }
+        "patternProperties" | "propertyNames" | "unevaluatedProperties" => {
+            "name each property under properties, with additionalProperties: false"
+        }
+        "prefixItems" | "contains" | "unevaluatedItems" | "additionalItems" => {
+            "give items one schema, which every item of the list has"
+        }
+        "contentEncoding" | "contentMediaType" | "contentSchema" => {
+            "say it with type: string and maxLength"
+        }
+        "$schema" => "leave $schema out: every input schema is read as draft 2020-12",
+        _ => {
+            "use only type, properties, required, additionalProperties, items, enum, const, \
+             minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, minLength, \
+             maxLength, pattern, format, minItems, maxItems, uniqueItems, minProperties, \
+             maxProperties, and title, description, default, examples, $comment"
+        }
+    }
+}
+
+/// Holds an input schema to the backend's allowlist (TLB's `bound`): only its keywords, nested
+/// at most `SCHEMA_DEPTH_MOST` deep, property names below the part's own plain and every name at
+/// most `NAME_LENGTH_MOST` long (the part's own names are checked as parameters, after), a
+/// pattern at most `PATTERN_BYTES_MOST` long, `uniqueItems` only beside a small `maxItems`. The
+/// shape of each keyword's value is jsonschema's to judge (`check_schema`). `at` is the path of
+/// keywords and names to `schema` (empty at the part's own).
+fn allowlisted(part: &str, schema: &Json, at: &str, depth: usize) -> Result<()> {
+    let place = if at.is_empty() { "the schema itself".to_string() } else { at.to_string() };
+    let join = |key: &str| if at.is_empty() { key.to_string() } else { format!("{at}.{key}") };
+    let Json::Object(map) = schema else { return Ok(()) };
+    if depth > SCHEMA_DEPTH_MOST {
+        bail!("`input.{part}` nests schemas more than {SCHEMA_DEPTH_MOST} deep (at {place})");
+    }
+    for (key, value) in map {
+        let k = key.as_str();
+        match k {
+            "$schema" if depth == 1 && value.as_str() == Some(SCHEMA_DRAFT) => {}
+            _ if SCHEMA_ANNOTATIONS.contains(&k) => {}
+            _ if !SCHEMA_ASSERTIONS.contains(&k) => bail!(
+                "`input.{part}` uses {k} (at {place}), which the backend doesn't take: {}",
+                instead(k)
+            ),
+            "properties" => {
+                for (name, sub) in value.as_object().into_iter().flatten() {
+                    let plain = depth == 1 || is_name(name);
+                    if !plain || name.len() > NAME_LENGTH_MOST {
+                        bail!(
+                            "`input.{part}` has a property name (at {place}) that isn't a plain name: name it with letters, digits and _, not starting with a digit, at most {NAME_LENGTH_MOST} characters"
+                        );
+                    }
+                    allowlisted(part, sub, &join(&format!("properties.{name}")), depth + 1)?;
+                }
+            }
+            "additionalProperties" | "items" => allowlisted(part, value, &join(k), depth + 1)?,
+            "uniqueItems" if value == &Json::Bool(true) => {
+                let most = map.get("maxItems").and_then(Json::as_u64);
+                if !most.is_some_and(|m| m <= UNIQUE_ITEMS_MOST) {
+                    bail!(
+                        "`input.{part}` has uniqueItems (at {place}) without a maxItems of at most {UNIQUE_ITEMS_MOST} beside it: give the list that maxItems, or leave uniqueItems out"
+                    );
+                }
+            }
+            "pattern" if value.as_str().is_some_and(|p| p.len() > PATTERN_BYTES_MOST) => bail!(
+                "`input.{part}` has a pattern (at {place}) longer than {PATTERN_BYTES_MOST} bytes"
+            ),
+            // The backend's matcher refuses these too (TLB's `bound::classify`): said here first.
+            "pattern" if value.as_str().is_some_and(word_boundary) => bail!(
+                "`input.{part}` has a pattern (at {place}) with a word boundary (\\b or \\B), \
+                 which the backend can't check at a bounded cost: write it with character classes \
+                 instead, such as ^[A-Za-z0-9 ]+$, or say it with maxLength or enum"
+            ),
+            "pattern"
+                if value
+                    .as_str()
+                    .and_then(positions)
+                    .is_some_and(|n| n > POSITIONS_MOST) =>
+            {
+                bail!(
+                    "`input.{part}` has a pattern (at {place}) too large once its counts are \
+                     written out (more than {POSITIONS_MOST} characters and classes): use smaller \
+                     counts ({{n}}), or say it with maxLength"
+                )
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Checks a plan against the schema as it is now and against the brief, and gives it back in
 /// the shape `prepare` returns: `steps`, `input`, `output`, and `tables` as SQLite reports them.
 /// `created` are the tables the compilation made. These are the checks of the backend's that
@@ -626,9 +839,44 @@ fn check_schema(part: &str, schema: &Json) -> Result<()> {
     ) {
         bail!("`input.{part}.additionalProperties` must be true, false or a schema");
     }
-    // What the backend makes of it, with the same crate and draft.
+    // The backend serves only what its allowlist takes (TLB's `bound`): its keywords said here
+    // first, so the plan can be fixed in this compilation.
+    if serde_json::to_string(schema).map_or(true, |t| t.len() > SCHEMA_BYTES_MOST) {
+        bail!(
+            "`input.{part}` is too large a schema (more than {} KiB written as JSON, \
+             descriptions and examples included): say less in it",
+            SCHEMA_BYTES_MOST >> 10
+        );
+    }
+    allowlisted(part, schema, "", 1)?;
+    // What the backend makes of it, with the same crate and draft: the shape of each keyword.
+    let draft = || jsonschema::options().with_draft(jsonschema::Draft::Draft202012);
     jsonschema::validator_for(schema)
         .map_err(|e| anyhow!("`input.{part}` isn't a valid JSON Schema: {e}"))?;
+    // The backend refuses a new endpoint whose input has a pattern its linear-time engine can't
+    // run within its limits (TLB's `verify::input_schemas`): said here first. The same crate,
+    // engine and limits as the backend's check.
+    let linear = jsonschema::PatternOptions::regex()
+        .size_limit(REGEX_SIZE_MOST)
+        .dfa_size_limit(REGEX_CACHE_MOST);
+    if draft().with_pattern_options(linear).build(schema).is_err() {
+        let fancy = jsonschema::PatternOptions::fancy_regex()
+            .size_limit(REGEX_SIZE_MOST)
+            .dfa_size_limit(REGEX_CACHE_MOST);
+        if draft().with_pattern_options(fancy).build(schema).is_err() {
+            bail!(
+                "`input.{part}` has a pattern too large for the backend to check at a bounded \
+                 cost: write a shorter pattern, with fewer and smaller counts ({{n}}), or say it \
+                 with maxLength, enum or format"
+            );
+        }
+        bail!(
+            "`input.{part}` has a pattern that needs a backtracking engine (a backreference such \
+             as \\1, or a look-around such as (?=...) or (?<!...)), which the backend refuses: \
+             write the pattern with anchored character classes and counts instead, such as \
+             ^[A-Z]{{2}}-[0-9]{{4}}$, or say it with maxLength, enum or format"
+        );
+    }
     Ok(())
 }
 
@@ -706,4 +954,65 @@ pub fn check_refusal(store: &Store, input: &Json) -> Result<Json> {
         out["same_as"] = table.into();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keywords an input schema may use are the backend's (TLB's `bound::ASSERTIONS`,
+    /// `bound::ANNOTATIONS`, `bound::DRAFT`, pinned there by `bound::tests`): the same literal
+    /// lists, pinned here too. Change both repositories together.
+    #[test]
+    fn the_input_schema_keywords_are_the_backends() {
+        assert_eq!(
+            SCHEMA_ASSERTIONS,
+            [
+                "type", "properties", "required", "additionalProperties", "items", "enum", "const",
+                "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+                "minLength", "maxLength", "pattern", "format", "minItems", "maxItems",
+                "uniqueItems", "minProperties", "maxProperties",
+            ]
+        );
+        assert_eq!(SCHEMA_ANNOTATIONS, ["title", "description", "default", "examples", "$comment"]);
+        assert_eq!(SCHEMA_DRAFT, "https://json-schema.org/draft/2020-12/schema");
+    }
+
+    /// What the backend's allowlist takes and refuses, as `check_schema` says it.
+    #[test]
+    fn check_schema_holds_to_the_backends_allowlist() {
+        let ok = json!({ "type": "object", "additionalProperties": false, "required": ["title"], "properties": {
+            "title": { "type": "string", "minLength": 1, "description": "x" },
+            "due_on": { "type": ["string", "null"], "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+            "status": { "type": "string", "enum": ["open", "done"], "default": "open" },
+            "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 10, "uniqueItems": true }
+        } });
+        check_schema("body", &ok).unwrap();
+        // A pattern of 1,024 positions is taken.
+        let edge = json!({ "type": "object", "properties": {
+            "b": { "type": "string", "pattern": "^[ab]{1022}$" }
+        } });
+        check_schema("body", &edge).unwrap();
+        assert_eq!(positions("^a{3}$"), Some(5));
+        assert_eq!(positions("^(ab|c){2,4}$"), Some(14));
+        for (bad, said) in [
+            (json!({ "type": "object", "properties": { "n": { "$id": "https://x/n" } } }), "uses $id (at properties.n)"),
+            (json!({ "type": "object", "properties": { "n": { "nullable": true } } }), "uses nullable"),
+            (json!({ "type": "object", "patternProperties": { "a": true } }), "uses patternProperties"),
+            (json!({ "type": "object", "$schema": "http://json-schema.org/draft-07/schema#" }), "uses $schema"),
+            (json!({ "type": "object", "properties": { "o": { "type": "object", "properties": { "a b": { "type": "string" } } } } }), "isn't a plain name"),
+            (json!({ "type": "object", "properties": { "n": { "type": "array", "uniqueItems": true, "maxItems": 33 } } }), "maxItems of at most 32"),
+            // Round thirty-three (review 16, R16-5): what TLB's matcher refuses, said here first.
+            (json!({ "type": "object", "properties": { "n": { "type": "string", "pattern": "\\bfoo\\b" } } }), "word boundary"),
+            (json!({ "type": "object", "properties": { "n": { "type": "string", "pattern": "^\\Bx" } } }), "word boundary"),
+            (json!({ "type": "object", "properties": { "n": { "type": "string", "pattern": "^[ab]{2000}$" } } }), "more than 1024 characters and classes"),
+            (json!({ "type": "object", "properties": { "n": { "type": "string", "pattern": "^(a[ab]{100}c){11}$" } } }), "more than 1024 characters and classes"),
+            (json!({ "type": "object", "properties": { "n": { "type": "string", "description": "x".repeat(70_000) } } }), "too large a schema"),
+            (json!({ "type": "object", "properties": { "n": { "type": "string", "$comment": 1 } } }), "isn't a valid JSON Schema"),
+            (json!({ "type": "object", "properties": { "n": { "type": "string", "title": {} } } }), "isn't a valid JSON Schema"),
+        ] {
+            let e = check_schema("body", &bad).unwrap_err().to_string();
+            assert!(e.contains(said), "{bad}: {e}");
+        }
+    }
 }
